@@ -4294,6 +4294,68 @@ test("QUEUE ARM: an UNRESOLVABLE queue candidate fails closed, never passes", ()
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("QUEUE ARM squash: the queue branch name is parsed as a hint only", () => {
+  assert.deepEqual(gateExports.parseQueueRef(`refs/heads/gh-readonly-queue/main/pr-6661-${Q_BASE}`), { baseRef: "main", number: 6661, baseSha: Q_BASE });
+  assert.deepEqual(gateExports.parseQueueRef(`gh-readonly-queue/release/v2/pr-7-${Q_BASE}`), { baseRef: "release/v2", number: 7, baseSha: Q_BASE });
+  for (const bad of [undefined, null, "", "refs/heads/main", `refs/heads/gh-readonly-queue/main/pr-0-${Q_BASE}`,
+    `refs/heads/gh-readonly-queue/main/pr-7-${Q_BASE.slice(1)}`, `refs/heads/gh-readonly-queue/main/pr-x-${Q_BASE}`,
+    `refs/heads/gh-readonly-queue/main/pr-7-${Q_BASE}/x`, `refs/heads/gh-readonly-queue/main/pr-7-${"A".repeat(40)}`]) {
+    assert.equal(gateExports.parseQueueRef(bad), null, String(bad));
+  }
+});
+
+test("QUEUE ARM squash: a single-parent group binds the hinted pull request, and refuses every other shape", () => {
+  const pr = { number: 42, head: { sha: Q_HEAD }, base: { ref: "main" } };
+  const refHint = { baseRef: "main", number: 42, baseSha: Q_BASE };
+  const ok = { groupHeadSha: Q_GROUP, baseSha: Q_BASE, parents: [Q_BASE], queuePulls: [], refHint, pr };
+  const m = gateExports.resolveSquashQueuedPr(ok);
+  assert.equal(m.status, "resolved", JSON.stringify(m));
+  assert.equal(m.number, 42); assert.equal(m.headAtEnqueue, Q_HEAD); assert.equal(m.shape, "squash"); assert.equal(m.candidates.length, 1);
+  assert.equal(gateExports.resolveSquashQueuedPr({ ...ok, queuePulls: [{ number: 42, head: { sha: Q_HEAD } }] }).status, "resolved");
+  const refused = {
+    "two parents": { parents: [Q_BASE, Q_HEAD] },
+    "parent is not the base": { parents: [Q_OLD] },
+    "no parent": { parents: [] },
+    "no base": { baseSha: null },
+    "no hint": { refHint: null },
+    "hint names another base": { refHint: { ...refHint, baseSha: Q_OLD } },
+    "hint names another base branch": { refHint: { ...refHint, baseRef: "release" } },
+    "hinted PR unreadable": { pr: null },
+    "hinted PR is another number": { pr: { ...pr, number: 43 } },
+    "hinted PR has no head": { pr: { ...pr, head: {} } },
+    "queue list names another PR": { queuePulls: [{ number: 43, head: { sha: Q_HEAD2 } }] },
+    "queue list names another head": { queuePulls: [{ number: 42, head: { sha: Q_OLD } }] },
+    "queue list unreadable": { queuePulls: null },
+  };
+  for (const [name, over] of Object.entries(refused)) {
+    const r = gateExports.resolveSquashQueuedPr({ ...ok, ...over });
+    assert.equal(r.status, "unresolved", name); assert.equal(r.number, null, name); assert.ok(r.reason, name);
+    const a = analyzeMergeGroup(qBaseCtx({ membership: r }));
+    assert.ok(a.findings.some((f) => f.code === "queue-membership-unresolved" && f.message.includes(r.reason)), name);
+  }
+});
+
+test("QUEUE ARM squash: the same gate must already have passed on the queued head", () => {
+  const run = (over = {}) => ({ name: "truthful-attribution-gate / truthful-attribution-gate", status: "completed", conclusion: "success",
+    completed_at: "2026-12-22T10:00:00Z", head_sha: Q_HEAD, app: { slug: "github-actions" }, ...over });
+  const v = (checkRuns) => gateExports.verifySquashHeadGate({ checkRuns, headSha: Q_HEAD });
+  assert.equal(v([run()]).ok, true);
+  assert.equal(v([run({ conclusion: "failure", completed_at: "2026-12-22T09:00:00Z" }), run()]).ok, true, "a passing rerun stands");
+  for (const [name, runs] of Object.entries({
+    unreadable: null, none: [], otherHead: [run({ head_sha: Q_OLD })], otherApp: [run({ app: { slug: "forged" } })],
+    otherName: [run({ name: "ci / build-test" })], failed: [run({ conclusion: "failure" })],
+    laterFailure: [run(), run({ conclusion: "failure", completed_at: "2026-12-22T11:00:00Z" })],
+    running: [run(), run({ status: "in_progress", conclusion: null, completed_at: null })],
+  })) assert.equal(v(runs).ok, false, name);
+  const membership = { status: "resolved", number: 42, headAtEnqueue: Q_HEAD, candidates: [{ number: 42 }], shape: "squash" };
+  const base = { membership, approvedHeadCheck: { ok: true }, reviewedHeadSha: Q_HEAD };
+  assert.ok(analyzeMergeGroup(qBaseCtx(base)).findings.some((f) => f.code === "queue-squash-head-gate"), "absent verdict fails closed");
+  assert.ok(analyzeMergeGroup(qBaseCtx({ ...base, squashHeadGate: v([]) })).findings.some((f) => f.code === "queue-squash-head-gate"));
+  assert.ok(!analyzeMergeGroup(qBaseCtx({ ...base, squashHeadGate: v([run()]) })).findings.some((f) => f.code === "queue-squash-head-gate"));
+  // a merge-shaped group is not asked for it
+  assert.ok(!analyzeMergeGroup(qBaseCtx({ ...base, membership: { ...membership, shape: undefined } })).findings.some((f) => f.code === "queue-squash-head-gate"));
+});
+
 test("QUEUE ARM CLI: --arm merge-group runs and fails closed with no API context", () => {
   const { dir, g } = tmpGitRepo();
   fs.writeFileSync(path.join(dir, "base.txt"), "base\n");
@@ -5025,6 +5087,68 @@ process.stdout.write(JSON.stringify(args.includes('--slurp')?[value]:value,
   f.pr.body += "\n\nAssisted-by: Codex (gpt-6)\nReviewed-by: Invented Person <review@example.invalid> (@invented-review, tier=maintainer)";
   r = queue(); assert.notEqual(r.status, 0); assert.match(r.stdout, /reviewed-by-fabricated/); f.pr.body = queueBody;
   r = queue(); assert.equal(r.status, 0, r.stdout + r.stderr);
+  // SQUASH-shaped group: the queue built ONE commit on the base, so the queued
+  // head is not a parent; the queue branch's name is the hint, the tree the proof.
+  const squash = git("commit-tree", mergeTree, "-p", base, "-m", "change workflow (#7)");
+  const runsEndpoint = oldRoot + "/commits/" + head + "/check-runs?filter=all";
+  const gateRun = (conclusion, extra = {}) => ({ name: "truthful-attribution-gate / truthful-attribution-gate", status: "completed",
+    conclusion, completed_at: stamp(now - 30000), head_sha: head, app: { slug: "github-actions" }, ...extra });
+  const squashQueue = (candidate = squash, ref = `refs/heads/gh-readonly-queue/main/pr-7-${base}`) => {
+    env.GITHUB_REF = ref; git("checkout", "--detach", candidate);
+    try { return queue(candidate); } finally { delete env.GITHUB_REF; }
+  };
+  api[oldRoot + "/commits/" + squash + "/pulls"] = [];
+  api[runsEndpoint] = { total_count: 1, check_runs: [gateRun("success")] };
+  const squashBinding = { ...binding, groupHeadSha: squash, parents: [base] };
+  r = squashQueue(); assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).queueBinding, squashBinding);
+  api[oldRoot + "/commits/" + squash + "/pulls"] = [f.pr];          // GitHub may also list the PR itself
+  r = squashQueue(); assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).queueBinding, squashBinding);
+  // the merge shape still binds by its parents, also with a queue branch ref present
+  r = squashQueue(group); assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).queueBinding, binding);
+  const refusals = [
+    ["no queue ref", () => squashQueue(squash, "refs/heads/main"), /queue-membership-unresolved/],
+    ["ref names another base", () => squashQueue(squash, `refs/heads/gh-readonly-queue/main/pr-7-${oldBase}`), /queue-membership-unresolved/],
+    ["ref names another base branch", () => squashQueue(squash, `refs/heads/gh-readonly-queue/release/pr-7-${base}`), /queue-membership-unresolved/],
+    ["queue list names another PR", () => { api[oldRoot + "/commits/" + squash + "/pulls"] = [{ ...f.pr, number: 8 }]; return squashQueue(); }, /queue-membership-unresolved/],
+    ["ref hint points at another PR", () => {
+      api[oldRoot + "/commits/" + squash + "/pulls"] = [];
+      // PR 8 is complete and readable; only its head differs (it is not this group's change)
+      for (const key of Object.keys(api)) {
+        const other = key.replace(/\/(pulls|issues)\/7(?=$|\/|\?|#)/, "/$1/8");
+        if (other !== key && !key.includes("#")) api[other] = structuredClone(api[key]);
+      }
+      api[oldRoot + "/pulls/8"] = { ...structuredClone(f.pr), number: 8, head: { ...structuredClone(f.pr.head), sha: oldBase } };
+      api[oldRoot + "/commits/" + oldBase + "/check-runs?filter=all"] = { total_count: 0, check_runs: [] };
+      return squashQueue(squash, `refs/heads/gh-readonly-queue/main/pr-8-${base}`);
+    }, /queue-candidate-mismatch/],
+    ["tree mismatch", () => {
+      const altered = git("commit-tree", headTree, "-p", base, "-m", "different tree");
+      api[oldRoot + "/commits/" + altered + "/pulls"] = [];
+      return squashQueue(altered);
+    }, /queue-candidate-mismatch/],
+    ["head moved", () => {
+      const moved = git("commit-tree", git("rev-parse", oldBase + "^{tree}"), "-p", head, "-m", "moved");
+      api[oldRoot + "/commits/" + moved + "/check-runs?filter=all"] = { total_count: 0, check_runs: [] };
+      f.pr.head.sha = moved; return squashQueue();
+    }, /queue-candidate-mismatch/],
+    ["no gate run on the head", () => { api[runsEndpoint] = { total_count: 0, check_runs: [] }; return squashQueue(); }, /queue-squash-head-gate/],
+    ["gate failed on the head", () => { api[runsEndpoint] = { total_count: 1, check_runs: [gateRun("failure")] }; return squashQueue(); }, /queue-squash-head-gate/],
+    ["gate still running on the head", () => { api[runsEndpoint] = { total_count: 2, check_runs: [gateRun("success"),
+      gateRun(null, { status: "in_progress", completed_at: null })] }; return squashQueue(); }, /queue-squash-head-gate/],
+  ];
+  for (const [name, attempt, code] of refusals) {
+    r = attempt();
+    assert.notEqual(r.status, 0, name + ": " + r.stdout + r.stderr);
+    assert.match(r.stdout, code, name);
+    assert.equal(JSON.parse(r.stdout).queueBinding, null, name);
+    f.pr.head.sha = head; api[oldRoot + "/commits/" + squash + "/pulls"] = [];
+    api[runsEndpoint] = { total_count: 1, check_runs: [gateRun("success")] };
+  }
+  for (const key of Object.keys(api)) if (/\/(pulls|issues)\/8(?=$|\/|\?)/.test(key)) delete api[key];
+  git("checkout", "--detach", group);
   // A real qualified review still authorizes unrelated work; it receives the
   // same exact current identity projection, without a fabricated delegation.
   const reviewEndpoint = oldRoot + "/pulls/7/reviews";
@@ -5039,6 +5163,13 @@ process.stdout.write(JSON.stringify(args.includes('--slurp')?[value]:value,
     [{ activity_type: "push", ref: "refs/heads/" + f.pr.head.ref, timestamp: stamp(now - 120000), before: base, after: head }];
   r = queue(); assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.deepEqual(JSON.parse(r.stdout).queueBinding, { ...binding, authority: "review" });
+  // the review authority binds a squash-shaped group the same way
+  r = squashQueue(); assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).queueBinding, { ...squashBinding, authority: "review" });
+  api[runsEndpoint] = { total_count: 0, check_runs: [] };
+  r = squashQueue(); assert.notEqual(r.status, 0); assert.match(r.stdout, /queue-squash-head-gate/);
+  api[runsEndpoint] = { total_count: 0, check_runs: [] };
+  git("checkout", "--detach", group);
   for (const change of [pr => { pr.head.sha = base; }, pr => { pr.base.ref = "release"; },
     pr => { pr.head.repo.id++; }, pr => { pr.base.repo.id++; }, pr => { pr.draft = true; }]) {
     const finalPr = structuredClone(f.pr); change(finalPr);
