@@ -235,3 +235,27 @@ test("producer parity refuses malformed owned pointers, newer marker text, backs
     const f = fixture(); change(f); refuses(f);
   }
 });
+
+test("a merge-queue landing on a later base is accepted only through the caller's proof of that landing", () => {
+  const AHEAD = "1".repeat(40), GROUP_TREE = "2".repeat(40);
+  const f = fixture(); f.post();
+  f.api[f.root + "/git/commits/" + LANDED] = { sha: LANDED, tree: { sha: GROUP_TREE }, parents: [{ sha: AHEAD }] };
+  const post = (queueLanded) => f.check({ arm: "post-merge", mergedSha: LANDED, queueLanded });
+  assert.equal(post(undefined).ok, false);
+  assert.match(post(undefined).reasons.join(";"), /landed squash parent\/tree differs/);
+  const seen = [];
+  const yes = (arg) => { seen.push(arg); return true; };
+  assert.equal(post(yes).ok, true, post(yes).reasons.join(";"));
+  assert.deepEqual(seen[0].landed, { sha: LANDED, tree: GROUP_TREE, parents: [AHEAD] });
+  assert.equal(seen[0].target.base.sha, BASE);
+  for (const answer of [false, "true", 1, undefined]) assert.equal(post(() => answer).ok, false, String(answer));
+  assert.equal(post(() => { throw new Error("unreadable"); }).ok, false);
+  // the exact landing never asks for the proof
+  const exact = fixture(); exact.post(); let asked = 0;
+  assert.equal(exact.check({ arm: "post-merge", mergedSha: LANDED, queueLanded: () => { asked++; return false; } }).ok, true);
+  assert.equal(asked, 0);
+  // a pre-merge check never consults it
+  const pre = fixture(); let preAsked = 0;
+  assert.equal(pre.check({ queueLanded: () => { preAsked++; return false; } }).ok, true);
+  assert.equal(preAsked, 0);
+});

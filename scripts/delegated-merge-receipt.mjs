@@ -138,7 +138,7 @@ export function readGithub(endpoint) {
 
 /** Pure authority evaluation with injectable read/Git transports; CLI has no bypass. */
 export function verifyDelegatedReceipt({ repository, pullRequest, expectedHead, arm, record = null, mergedSha = null,
-  get = readGithub, mergeTree, now = Date.now(), policy }) {
+  get = readGithub, mergeTree, now = Date.now(), policy, queueLanded = null }) {
   try {
     const authority = validatePolicy(policy ?? authorityPolicy());
     requireThat(NAME.test(repository) && positive(Number(pullRequest)) && SHA.test(expectedHead)
@@ -229,8 +229,15 @@ export function verifyDelegatedReceipt({ repository, pullRequest, expectedHead, 
       const at = time(before.mergedAt);
       requireThat(at >= created && at >= issued && at <= until, "merge occurred outside the authorization window");
       const landed = read(root + "/git/commits/" + mergedSha);
-      requireThat(landed?.sha === mergedSha && landed.tree?.sha === target.mergeTree && Array.isArray(landed.parents)
-        && landed.parents.length === 1 && landed.parents[0].sha === target.base.sha, "landed squash parent/tree differs");
+      const exact = landed?.sha === mergedSha && landed.tree?.sha === target.mergeTree && Array.isArray(landed.parents)
+        && landed.parents.length === 1 && landed.parents[0].sha === target.base.sha;
+      // A merge-queue landing (maintainer decision of 2026-12-23): the landed
+      // commit is the group head, possibly on a later base. Only the caller's
+      // proof of that exact landing, for this receipt's change, accepts it.
+      const queued = !exact && typeof queueLanded === "function" && landed?.sha === mergedSha && Array.isArray(landed.parents)
+        && SHA.test(landed.tree?.sha ?? "") && landed.parents.every(p => SHA.test(p?.sha ?? ""))
+        && queueLanded({ landed: { sha: landed.sha, tree: landed.tree.sha, parents: landed.parents.map(p => p.sha) }, target }) === true;
+      requireThat(exact || queued, "landed squash parent/tree differs");
       const governance = read(root + "/git/commits/" + target.policy.sha);
       requireThat(governance?.sha === target.policy.sha && (target.policy.ref !== target.base.ref || target.policy.sha === target.base.sha), "historical governance binding differs");
     }
