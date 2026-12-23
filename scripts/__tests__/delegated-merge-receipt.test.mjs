@@ -259,3 +259,26 @@ test("a merge-queue landing on a later base is accepted only through the caller'
   assert.equal(pre.check({ queueLanded: () => { preAsked++; return false; } }).ok, true);
   assert.equal(preAsked, 0);
 });
+
+test("a live base the merge queue moved past the receipt's base binds only through the caller's proof", () => {
+  const AHEAD = "1".repeat(40);
+  const moved = () => { const f = fixture(); f.api[f.root + "/git/ref/heads/main"].object.sha = AHEAD; return f; };
+  refuses(moved(), /ref moved/);
+  const seen = [];
+  assert.equal(moved().check({ baseAdvance: (live, target) => { seen.push([live, target.base.sha]); return true; } }).ok, true);
+  assert.deepEqual(seen[0], [AHEAD, BASE]);
+  for (const answer of [false, "true", 1, undefined]) refuses(moved(), /ref moved/, { baseAdvance: () => answer });
+  refuses(moved(), /unreadable/, { baseAdvance: () => { throw new Error("unreadable"); } });
+  // a governance ref that is not the base branch never moves with it
+  const g = moved(); g.receipt.target.policy = { ref: "governance", sha: BASE }; g.seal();
+  g.api[g.root].default_branch = "governance";
+  g.api[g.root + "/git/ref/heads/governance"] = { ref: "refs/heads/governance", object: { type: "commit", sha: AHEAD } };
+  refuses(g, undefined, { baseAdvance: () => true });
+  // the live base read at the end of verification is held to the same rule
+  const late = fixture(), original = late.get; let reads = 0;
+  late.get = (p) => { const v = original(p); if (p === late.root + "/git/ref/heads/main" && ++reads > 2) v.object.sha = AHEAD; return v; };
+  assert.equal(late.check({ baseAdvance: () => true }).ok, true);
+  const lateNo = fixture(), originalNo = lateNo.get; let readsNo = 0;
+  lateNo.get = (p) => { const v = originalNo(p); if (p === lateNo.root + "/git/ref/heads/main" && ++readsNo > 2) v.object.sha = AHEAD; return v; };
+  refuses(lateNo, /changed during verification/);
+});

@@ -5072,6 +5072,22 @@ process.stdout.write(JSON.stringify(args.includes('--slurp')?[value]:value,
   git("checkout", "--detach", inLine);
   r = queue(inLine, ahead); assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.deepEqual(JSON.parse(r.stdout).queueBinding, { ...binding, baseSha: ahead, groupHeadSha: inLine, parents: [ahead, head], groupTree: inLineTree });
+  // the queue arm writes its pass record for exactly this verdict, and only in enforce mode
+  const passRecord = `::notice::truthful-attribution-gate QUEUE-PASS v1 repository=${repo} pr=7 head=${head} group=${inLine} base=${ahead}`;
+  assert.ok(r.stderr.split("\n").includes(passRecord), r.stderr);
+  r = run("--arm", "merge-group", "--merge-group-head", inLine, "--merge-group-base", ahead, "--mode", "warn");
+  assert.equal(r.status, 0); assert.doesNotMatch(r.stdout + r.stderr, /QUEUE-PASS/);
+  // the pull request ahead landed while this group waited: the live base moved
+  // to the group's own base, and the receipt still binds
+  api[oldRoot + "/git/ref/heads/main"].object.sha = ahead;
+  r = queue(inLine, ahead); assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(r.stderr.split("\n").includes(passRecord), r.stderr);
+  // ...but not when the live base moved anywhere else
+  const elsewhere = git("commit-tree", git("rev-parse", ahead + "^{tree}"), "-p", base, "-m", "another landing");
+  api[oldRoot + "/git/ref/heads/main"].object.sha = elsewhere;
+  r = queue(inLine, ahead); assert.notEqual(r.status, 0); assert.match(r.stdout, /merge-authorization-unverifiable/);
+  assert.doesNotMatch(r.stderr, /QUEUE-PASS/);
+  api[oldRoot + "/git/ref/heads/main"].object.sha = base;
   // a later base that does not descend from the receipt's base is refused
   git("checkout", "--detach", oldBase);
   fs.writeFileSync(path.join(directory, "sibling.txt"), "a base beside the receipt's\n");
@@ -5319,7 +5335,10 @@ process.stdout.write(JSON.stringify(args.includes('--slurp')?[value]:value,
   };
   const selfRun = () => actionsRun("6200", 9700, { event: "push", head_branch: "main", status: "in_progress", conclusion: null },
     { status: "in_progress", conclusion: null, completed_at: null });
-  const queueRuns = (runExtra = {}, checkExtra = {}) => { api[landedRuns] = { total_count: 2, check_runs: [actionsRun("6100", 9600, runExtra, checkExtra), selfRun()] }; };
+  const queueRuns = (runExtra = {}, checkExtra = {}, record = `truthful-attribution-gate QUEUE-PASS v1 repository=${repo} pr=7 head=${head} group=${queueLanded} base=${ahead}`) => {
+    api[landedRuns] = { total_count: 2, check_runs: [actionsRun("6100", 9600, runExtra, checkExtra), selfRun()] };
+    api["/repos/" + repo + "/check-runs/9600/annotations"] = record === null ? [] : [{ annotation_level: "notice", message: record }];
+  };
   const hostRunId = env.GITHUB_RUN_ID;
   const postQueued = () => { env.GITHUB_RUN_ID = "6200"; try { return run("--arm", "post-merge", "--commit", queueLanded, "--gate-suite", suitePath); } finally { env.GITHUB_RUN_ID = hostRunId; if (hostRunId === undefined) delete env.GITHUB_RUN_ID; } };
   queueRuns();
@@ -5330,6 +5349,8 @@ process.stdout.write(JSON.stringify(args.includes('--slurp')?[value]:value,
     ["the merge_group run was on another base", () => queueRuns({ head_branch: `gh-readonly-queue/main/pr-7-${base}` })],
     ["the merge_group run failed", () => queueRuns({ conclusion: "failure" }, { conclusion: "failure" })],
     ["the merge_group run came from another caller workflow", () => queueRuns({ path: ".github/workflows/other.yml" })],
+    ["a green merge_group run without the queue pass record (warn mode)", () => queueRuns({}, {}, null)],
+    ["the pass record of another group", () => queueRuns({}, {}, `truthful-attribution-gate QUEUE-PASS v1 repository=${repo} pr=7 head=${head} group=${inLine} base=${ahead}`)],
   ]) {
     arrange(); r = postQueued();
     assert.notEqual(r.status, 0, name + ": " + r.stdout + r.stderr); assert.match(r.stdout, /merge-authorization-unverifiable/, name);
@@ -7327,12 +7348,14 @@ function qlRuns() {
     502: wrWith({ headSha: QL_LANDED, checkSuiteId: 902, referencedWorkflows: [{ path: `cinatra-ai/ci/.github/workflows/truthful-attribution-gate.yml@${TAG}`, sha: TAG }],
       path: QL_CALLER, event: "push", headBranch: "main", status: "in_progress", conclusion: null }, ["2"]),
   };
-  return { runs, map };
+  const record = `truthful-attribution-gate QUEUE-PASS v1 repository=cinatra-ai/cinatra pr=42 head=${QL_HEAD} group=${QL_LANDED} base=${QL_BASE}`;
+  const annotations = { 1: [{ annotation_level: "notice", message: record }] };
+  return { runs, map, annotations };
 }
-function qlVerify({ runs, map, over = {} } = qlRuns()) {
+function qlVerify({ runs, map, annotations, over = {} } = qlRuns()) {
   return gateExports.verifyQueueLanding({ checkRuns: runs, runWorkflow: (id) => map[String(id)] || null, suiteFile: WF_SUITE,
     landedSha: QL_LANDED, parents: [QL_BASE], prNumber: 42, prBaseRef: "main", prHeadSha: QL_HEAD, reviewedHeadSha: QL_HEAD,
-    selfRun: map[502], ...over });
+    selfRun: map[502], repository: "cinatra-ai/cinatra", annotationsOf: (id) => { const a = annotations[String(id)]; if (a === "throw") throw new Error("403"); return a ?? null; }, ...over });
 }
 
 test("QUEUE LANDING: a landed merge-group head binds through this gate's passed merge_group run for that pull request", () => {
@@ -7340,6 +7363,8 @@ test("QUEUE LANDING: a landed merge-group head binds through this gate's passed 
   const ok = qlVerify();
   assert.equal(ok.ok, true, ok.reason);
   assert.equal(ok.groupHeadSha, QL_LANDED); assert.equal(ok.baseSha, QL_BASE);
+  assert.equal(gateExports.queuePassRecord({ repository: "cinatra-ai/cinatra", pullRequest: 42, headSha: QL_HEAD, groupHeadSha: QL_LANDED, baseSha: QL_BASE }),
+    qlRuns().annotations[1][0].message);
   // the two-parent (merge) shape binds when its second parent is the reviewed head
   assert.equal(qlVerify({ ...qlRuns(), over: { parents: [QL_BASE, QL_HEAD] } }).ok, true);
   const refused = {
@@ -7363,6 +7388,17 @@ test("QUEUE LANDING: a landed merge-group head binds through this gate's passed 
     "unreadable check-runs": (f) => { f.runs = null; },
     "no gate context in the suite": (f) => { f.over = { suiteFile: { ok: true, value: { ...WF_SUITE.value, requiredContexts: [WF_SUITE.value.requiredContexts[0]] } } }; },
     "no resolver": (f) => { f.over = { runWorkflow: null }; },
+    // the gate's own verdict, never the run's colour (a warn-mode run is green on every verdict)
+    "a green run without the queue pass record": (f) => { f.annotations[1] = [{ annotation_level: "warning", message: "truthful-attribution [queue-approved-head] refused" }]; },
+    "the pass record as a warning": (f) => { f.annotations[1] = [{ ...f.annotations[1][0], annotation_level: "warning" }]; },
+    "the pass record of another pull request": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace("pr=42", "pr=43"); },
+    "the pass record of another head": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace(QL_HEAD, Q_OLD); },
+    "the pass record of another group": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace(QL_LANDED, Q_OLD); },
+    "the pass record of another base": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace(QL_BASE, Q_OLD); },
+    "the pass record of another repository": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace("cinatra-ai/cinatra", "cinatra-ai/other"); },
+    "unreadable annotations": (f) => { f.annotations[1] = "throw"; },
+    "no annotations": (f) => { delete f.annotations[1]; },
+    "no annotation reader": (f) => { f.over = { annotationsOf: null }; },
   };
   for (const [name, change] of Object.entries(refused)) {
     const f = { ...qlRuns(), over: {} }; change(f);

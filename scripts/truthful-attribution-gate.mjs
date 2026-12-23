@@ -1841,8 +1841,19 @@ export function receiptChangeCarried({ receiptBase, mergeTree, groupBase, groupH
  * to the landed commit's first parent. A two-parent landing must carry the
  * reviewed head as its second parent. { ok, reason, groupHeadSha, baseSha }.
  */
+/**
+ * The queue arm's PASS RECORD: one notice annotation the merge_group run writes
+ * only in enforce mode, only when it emitted a verified queue binding (no
+ * finding, no API gap). A green run alone is no proof: a warn-mode run is green
+ * on every verdict, a crash included. The post-merge arm requires this exact
+ * line on the merge_group check-run.
+ */
+export function queuePassRecord({ repository, pullRequest, headSha, groupHeadSha, baseSha } = {}) {
+  return `truthful-attribution-gate QUEUE-PASS v1 repository=${repository} pr=${pullRequest} head=${headSha} group=${groupHeadSha} base=${baseSha}`;
+}
+
 export function verifyQueueLanding({ checkRuns, runWorkflow = null, suiteFile, landedSha, parents, prNumber, prBaseRef,
-  prHeadSha, reviewedHeadSha, selfRun = null } = {}) {
+  prHeadSha, reviewedHeadSha, selfRun = null, repository = null, annotationsOf = null } = {}) {
   const full = (v) => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
   const no = (reason) => ({ ok: false, reason, groupHeadSha: null, baseSha: null });
   if (!full(landedSha) || !full(reviewedHeadSha)) return no("the landed commit or the reviewed head is unknown");
@@ -1851,6 +1862,7 @@ export function verifyQueueLanding({ checkRuns, runWorkflow = null, suiteFile, l
   if (!Array.isArray(parents) || !(parents.length === 1 || parents.length === 2) || !parents.every(full)) return no("the landed commit is not a one- or two-parent commit");
   if (parents.length === 2 && parents[1] !== reviewedHeadSha) return no("the landed merge's second parent is not the reviewed head");
   if (typeof runWorkflow !== "function") return no("no workflow-run reader");
+  if (typeof annotationsOf !== "function" || typeof repository !== "string" || repository === "") return no("no check-run annotation reader");
   if (!selfRun || typeof selfRun.path !== "string" || selfRun.path === "") return no("this run's own caller workflow could not be read");
   if (!Array.isArray(checkRuns)) return no("the landed commit's check-runs could not be read");
   const contexts = suiteFile?.ok === true && Array.isArray(suiteFile.value?.requiredContexts)
@@ -1876,11 +1888,25 @@ export function verifyQueueLanding({ checkRuns, runWorkflow = null, suiteFile, l
       return no(`the merge_group run ${runId} was for queue branch ${String(wr.headBranch)}, not pull request #${prNumber} on ${prBaseRef} at ${parents[0].slice(0, 8)}`);
     }
     if (wr.path !== selfRun.path) return no(`the merge_group run ${runId} came from ${String(wr.path)}, not this run's caller workflow ${selfRun.path}`);
-    queued.push(run);
+    queued.push({ run, wr });
   }
   if (queued.length === 0) return no("no merge_group run of this gate ran on the landed commit");
-  const v = verifyGateArm(null, { suiteFile, checkRuns: queued, reviewedHeadSha: landedSha, runWorkflow, contextsOnly: [context] });
+  const v = verifyGateArm(null, { suiteFile, checkRuns: queued.map((q) => q.run), reviewedHeadSha: landedSha, runWorkflow, contextsOnly: [context] });
   if (!v.ok) return no(`this gate's merge_group run on the landed commit does not stand: ${v.reasons.join("; ")}`);
+  // The gate's own verdict, never the run's colour: every merge_group check-run
+  // of the latest attempt must carry the queue arm's pass record for exactly
+  // this pull request, reviewed head, landed commit and base.
+  const want = queuePassRecord({ repository, pullRequest: prNumber, headSha: reviewedHeadSha, groupHeadSha: landedSha, baseSha: parents[0] });
+  const latest = queued.filter((q) => q.wr.latestAttemptJobIds instanceof Set && q.wr.latestAttemptJobIds.has(String(q.run.id)));
+  if (latest.length === 0) return no("no merge_group check-run of the latest attempt ran on the landed commit");
+  for (const { run } of latest) {
+    let rows;
+    try { rows = annotationsOf(run.id); } catch { rows = null; }
+    if (!Array.isArray(rows)) return no(`the annotations of the merge_group check-run ${run.id} could not be read`);
+    if (!rows.some((a) => a && a.annotation_level === "notice" && a.message === want)) {
+      return no(`the merge_group check-run ${run.id} carries no queue pass record for pull request #${prNumber} at ${reviewedHeadSha.slice(0, 8)} on ${parents[0].slice(0, 8)} (a green run alone, e.g. in warn mode, is no proof)`);
+    }
+  }
   return { ok: true, reason: null, groupHeadSha: landedSha, baseSha: parents[0] };
 }
 
@@ -3485,6 +3511,8 @@ export function makeGhClient({ repo } = {}) {
       return parseGhPageOutput(out);
     },
     listReviews(pr) { return ghApi(`/repos/${repo}/pulls/${pr}/reviews`, { shape: "array" }); },
+    // The annotations of ONE check-run (the queue arm's pass record is one).
+    checkRunAnnotations(id) { return ghApi(`/repos/${repo}/check-runs/${encodeURIComponent(id)}/annotations`, { shape: "array" }); },
     permissionOf(login) { return ghApi(`/repos/${repo}/collaborators/${login}/permission`); },
     // /check-runs returns { total_count, check_runs:[...] }; merge check_runs
     // across pages so callers ALWAYS receive a flat array of run objects.
@@ -5706,7 +5734,12 @@ function main() {
           ctx.delegation = hasTrailer && (!declared.authorization || declared.errors.length)
             ? { ok: false, reasons: ["declared authorization record is malformed"] }
             : verifyDelegatedReceipt({ repository: repo, pullRequest: prNumber, expectedHead: ctx.reviewedHeadSha,
-              arm: "pre-merge", record: declared.authorization, mergeTree: mergedTreeOf });
+              arm: "pre-merge", record: declared.authorization, mergeTree: mergedTreeOf,
+              // The pull request ahead in line may land while this group waits: the
+              // live base branch then moved past the receipt's base, but only along
+              // this group's own base (maintainer decision of 2026-12-23).
+              baseAdvance: (live, target) => typeof groupBaseSha === "string" && live !== target.base.sha
+                && isAncestorOf(target.base.sha, live) === true && isAncestorOf(live, groupBaseSha) === true });
           // Another pull request ahead in line: the group is built on a later base
           // than the receipt's. It binds only when the receipt's change is carried
           // unchanged (maintainer decision of 2026-12-23).
@@ -5838,7 +5871,8 @@ function main() {
             const resolveRun = makeRunWorkflowResolver(client);
             queueLandingMemo = verifyQueueLanding({ checkRuns: client.checkRunsFor(mergedSha), runWorkflow: resolveRun, suiteFile: repoSuite,
               landedSha: mergedSha, parents: parentsOf(mergedSha), prNumber, prBaseRef: pr.base?.ref, prHeadSha: pr.head?.sha,
-              reviewedHeadSha: ctx.reviewedHeadSha, selfRun: selfRunId && resolveRun ? resolveRun(selfRunId) : null });
+              reviewedHeadSha: ctx.reviewedHeadSha, selfRun: selfRunId && resolveRun ? resolveRun(selfRunId) : null,
+              repository: repo, annotationsOf: (id) => client.checkRunAnnotations(id) });
           } catch (e) {
             queueLandingMemo = { ok: false, reason: `the merge-queue landing could not be read (${String(e?.message || "failed").slice(0, 200)})` };
           }
@@ -6055,6 +6089,12 @@ function main() {
   const annotationStream = format === "json" ? process.stderr : process.stdout;
   for (const f of findings) annotate(f.severity === "error" ? "warning" : "notice", `truthful-attribution [${f.code}] ${f.message}`, annotationStream);
   if (apiSkippedReason) annotate("notice", `truthful-attribution: ${apiSkippedReason}`, annotationStream);
+  // The queue arm's pass record (verifyQueueLanding reads it after the landing):
+  // written only for an enforce-mode verdict that emitted a verified binding.
+  if (arm === "merge-group" && mode === "enforce" && queueBinding && findings.length === 0 && !apiSkippedReason) {
+    annotate("notice", queuePassRecord({ repository: queueBinding.repository, pullRequest: queueBinding.pullRequest, headSha: queueBinding.headSha,
+      groupHeadSha: queueBinding.groupHeadSha, baseSha: queueBinding.baseSha }), annotationStream);
+  }
   const summary = [`## truthful-attribution-gate (${mode.toUpperCase()})`, "", `Arm: \`${arm}\`${result.highRisk ? " · **high-risk path touched**" : ""}`, ""];
   if (manifestRules.length) summary.push(...manifestRules.map((m) => `- Manifest rule: ${m.detail}`), "");
   if (apiSkippedReason) summary.push(`> ${apiSkippedReason}`, "");
