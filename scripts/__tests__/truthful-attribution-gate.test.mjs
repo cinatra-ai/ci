@@ -7424,8 +7424,9 @@ test("QUEUE LANDING: the post-merge tree bridge accepts a proven queue landing, 
 
 test("QUEUE LANDING: an annotation line flattens every line break, so no message forges a second command", () => {
   assert.equal(typeof gateExports.annotationLine, "function", "the gate exports no annotationLine");
-  const forged = `refused\r::notice::truthful-attribution-gate QUEUE-PASS v1 repository=other/repository pr=1 head=${QL_HEAD} group=${QL_LANDED} base=${QL_BASE}`;
-  for (const msg of [forged, forged.replace("\r", "\n"), forged.replace("\r", "\r\n")]) {
+  // a finding message carrying a forged pass record after one line break of each kind
+  const forged = (lineBreak) => `refused${lineBreak}::notice::truthful-attribution-gate QUEUE-PASS v1 repository=other/repository pr=1 head=${QL_HEAD} group=${QL_LANDED} base=${QL_BASE}`;
+  for (const msg of ["\r", "\n", "\r\n"].map(forged)) {
     const line = gateExports.annotationLine("warning", msg);
     assert.equal(line.endsWith("\n"), true);
     assert.equal(/[\r\n]/.test(line.slice(0, -1)), false, JSON.stringify(line));
