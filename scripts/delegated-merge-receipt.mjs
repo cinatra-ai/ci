@@ -138,7 +138,7 @@ export function readGithub(endpoint) {
 
 /** Pure authority evaluation with injectable read/Git transports; CLI has no bypass. */
 export function verifyDelegatedReceipt({ repository, pullRequest, expectedHead, arm, record = null, mergedSha = null,
-  get = readGithub, mergeTree, now = Date.now(), policy }) {
+  get = readGithub, mergeTree, now = Date.now(), policy, queueLanded = null, baseAdvance = null }) {
   try {
     const authority = validatePolicy(policy ?? authorityPolicy());
     requireThat(NAME.test(repository) && positive(Number(pullRequest)) && SHA.test(expectedHead)
@@ -197,6 +197,13 @@ export function verifyDelegatedReceipt({ repository, pullRequest, expectedHead, 
     requireThat(meta?.id === target.repositoryId && meta.full_name === repository && meta.default_branch === target.policy.ref
       && meta.owner?.id === authority.publisher.organizationId && meta.owner.type === "Organization"
       && meta.archived === false && meta.disabled === false, "repository governance identity differs");
+    // The live base may have moved past the receipt's base only by the caller's
+    // proof (baseAdvance: the merge queue landing the groups ahead in line). A
+    // governance ref that is the base branch at the base commit moves with it.
+    const baseHolds = live => live === target.base.sha
+      || (typeof baseAdvance === "function" && SHA.test(live) && baseAdvance(live, target) === true);
+    const governanceHolds = live => live === target.policy.sha
+      || (target.policy.ref === target.base.ref && target.policy.sha === target.base.sha && baseHolds(live));
     const liveRef = refName => {
       const data = read(root + "/git/ref/heads/" + encodeURIComponent(refName));
       requireThat(data?.ref === "refs/heads/" + refName && data.object?.type === "commit" && SHA.test(data.object.sha), "live ref unavailable");
@@ -222,15 +229,22 @@ export function verifyDelegatedReceipt({ repository, pullRequest, expectedHead, 
     requireThat(typeof mergeTree === "function" && mergeTree(target.base.sha, target.headSha) === target.mergeTree, "mechanical merge tree differs or is unavailable");
     if (arm === "pre-merge") {
       requireThat(before.state === "open" && before.merged === false && now >= issued && now <= until, "authorization expired or candidate is not open");
-      requireThat(liveRef(target.base.ref) === target.base.sha && liveRef(target.policy.ref) === target.policy.sha, "actual target or governance ref moved");
+      requireThat(baseHolds(liveRef(target.base.ref)) && governanceHolds(liveRef(target.policy.ref)), "actual target or governance ref moved");
     } else {
       requireThat(SHA.test(mergedSha) && before.state === "closed" && before.merged === true && before.mergeCommit === mergedSha,
         "postmerge PR does not bind the landed commit");
       const at = time(before.mergedAt);
       requireThat(at >= created && at >= issued && at <= until, "merge occurred outside the authorization window");
       const landed = read(root + "/git/commits/" + mergedSha);
-      requireThat(landed?.sha === mergedSha && landed.tree?.sha === target.mergeTree && Array.isArray(landed.parents)
-        && landed.parents.length === 1 && landed.parents[0].sha === target.base.sha, "landed squash parent/tree differs");
+      const exact = landed?.sha === mergedSha && landed.tree?.sha === target.mergeTree && Array.isArray(landed.parents)
+        && landed.parents.length === 1 && landed.parents[0].sha === target.base.sha;
+      // A merge-queue landing (maintainer decision of 2026-12-23): the landed
+      // commit is the group head, possibly on a later base. Only the caller's
+      // proof of that exact landing, for this receipt's change, accepts it.
+      const queued = !exact && typeof queueLanded === "function" && landed?.sha === mergedSha && Array.isArray(landed.parents)
+        && SHA.test(landed.tree?.sha ?? "") && landed.parents.every(p => SHA.test(p?.sha ?? ""))
+        && queueLanded({ landed: { sha: landed.sha, tree: landed.tree.sha, parents: landed.parents.map(p => p.sha) }, target }) === true;
+      requireThat(exact || queued, "landed squash parent/tree differs");
       const governance = read(root + "/git/commits/" + target.policy.sha);
       requireThat(governance?.sha === target.policy.sha && (target.policy.ref !== target.base.ref || target.policy.sha === target.base.sha), "historical governance binding differs");
     }
@@ -242,7 +256,7 @@ export function verifyDelegatedReceipt({ repository, pullRequest, expectedHead, 
     requireThat(finalMeta?.id === meta.id && finalMeta.full_name === meta.full_name && finalMeta.default_branch === meta.default_branch
       && finalMeta.owner?.id === authority.publisher.organizationId && finalMeta.owner.type === "Organization"
       && finalMeta.archived === false && finalMeta.disabled === false, "repository governance changed during verification");
-    if (arm === "pre-merge") requireThat(liveRef(target.base.ref) === target.base.sha && liveRef(target.policy.ref) === target.policy.sha,
+    if (arm === "pre-merge") requireThat(baseHolds(liveRef(target.base.ref)) && governanceHolds(liveRef(target.policy.ref)),
       "actual target or governance ref changed during verification");
     requireThat(canonical(snapshot(read(root + "/pulls/" + number))) === canonical(before), "PR changed during receipt verification");
     if (profileBefore !== null) requireThat(canonical(publisherProfile()) === canonical(profileBefore), "publisher App profile changed during verification");

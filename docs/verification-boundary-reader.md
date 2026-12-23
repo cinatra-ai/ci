@@ -64,6 +64,24 @@ that head, the head arrived before the pull request's newest merge-queue entry
 reusable workflow, as the repository's gate-suite.json declares it, already
 concluded success on that head. Any mismatch fails closed. A merge-shaped group keeps the two parents `[baseSha, headSha]`.
 
+Several pull requests may be in line at once (maintainer decision of
+2026-12-23). A delegated pull request behind another one gets a group built on
+a later base than its receipt's. The group still binds when its base descends
+from the receipt's base, the group tree is the head merged onto the group's
+base, and the group's own change (group base to group head) has the same
+change fingerprint as the receipt's change (receipt base to merge tree). The
+emitted binding then names the group's base, not the receipt's. Anything else
+fails closed.
+
+After the queue lands the group head, the post-merge arm accepts the landed
+commit as the reviewed change when it is exactly a merge-group head: this
+gate's merge_group run, from the same caller workflow, ran on that commit for
+the pull request its queue branch names, on the landed commit's first parent,
+and concluded success under the identity rules of the gate-suite context. A
+two-parent landing must carry the reviewed head as its second parent. A
+delegated landing on a later base also needs the receipt's change carried
+unchanged, as above. A run that cannot be read fails closed.
+
 Warning, offline, failed, pre-merge and post-merge reports carry a null binding.
 A consumer must execute its pinned engine itself, require successful enforce
 output and matching requested group/repository identities, and repeat its reads

@@ -1789,6 +1789,127 @@ export function queueShapeBound(q, m, baseSha) {
     && q.parents?.length === 2 && q.parents[0] === baseSha && q.parents[1] === m.headAtEnqueue;
 }
 
+// ---------------------------------------------------------------------------
+// SEVERAL PULL REQUESTS IN LINE, and the queue's own green test as the proof of
+// a landing (maintainer decision of 2026-12-23). Two readings:
+//
+//  - Queue side (receiptChangeCarried). A delegated receipt names the base it
+//    was issued on and the merge tree of its head on that base. With a second
+//    pull request in line, its group is built on the group ahead of it, so the
+//    base is a LATER commit and the tree differs. The group still binds when its
+//    base descends from the receipt's base and its own change (group base to
+//    group head) carries the SAME change fingerprint as the receipt's change
+//    (receipt base to merge tree): the authorized change applies unchanged.
+//
+//  - Post-merge side (verifyQueueLanding). A queue lands the group head itself
+//    on the base branch. The landed commit is then accepted as reviewed when it
+//    IS a merge-group head whose merge_group run of this same gate, from the
+//    same caller workflow, passed for this pull request: the queue arm judged
+//    that exact candidate. Anything that cannot be read fails closed.
+// ---------------------------------------------------------------------------
+
+/**
+ * Queue side: does a group built on a later base carry exactly the change the
+ * delegated receipt authorized? { ok, reason } plus the bound facts on ok.
+ */
+export function receiptChangeCarried({ receiptBase, mergeTree, groupBase, groupHead, cwd = process.cwd(),
+  isAncestor = isAncestorOf, fingerprint = contentFingerprint } = {}) {
+  const full = (v) => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
+  const no = (reason) => ({ ok: false, reason });
+  if (![receiptBase, mergeTree, groupBase, groupHead].every(full)) return no("the receipt's base or merge tree, or the group's base or head, is unknown");
+  if (groupBase === receiptBase) return no("the group is built on the receipt's own base, where the exact tree binding applies");
+  const descends = isAncestor(receiptBase, groupBase, cwd);
+  if (descends !== true) {
+    return no(descends === false
+      ? `the group's base ${groupBase.slice(0, 8)} does not descend from the receipt's base ${receiptBase.slice(0, 8)}`
+      : `whether the group's base ${groupBase.slice(0, 8)} descends from the receipt's base ${receiptBase.slice(0, 8)} could not be read`);
+  }
+  const want = fingerprint(receiptBase, mergeTree, cwd, { treeish: true });
+  const got = fingerprint(groupBase, groupHead, cwd, { treeish: true });
+  if (!want || !got) return no("the change fingerprint of the receipt or of the group could not be computed");
+  if (want !== got) return no("the group's own change is not the receipt's change applied unchanged (the change fingerprint differs)");
+  return { ok: true, reason: null, receiptBase, groupBase, groupHead };
+}
+
+/**
+ * Post-merge side: is `landedSha` a merge-group head that this gate's
+ * merge_group run, from the same caller workflow as this run, passed for pull
+ * request `prNumber`? The run is found by the gate context the repository's
+ * gate-suite.json pins, read with the same identity rules as a Gate-suite
+ * context (verifyGateArm), and bound by its own queue branch name
+ * (gh-readonly-queue/<base branch>/pr-<n>-<base sha>) to this pull request and
+ * to the landed commit's first parent. A two-parent landing must carry the
+ * reviewed head as its second parent. { ok, reason, groupHeadSha, baseSha }.
+ */
+/**
+ * The queue arm's PASS RECORD: one notice annotation the merge_group run writes
+ * only in enforce mode, only when it emitted a verified queue binding (no
+ * finding, no API gap). A green run alone is no proof: a warn-mode run is green
+ * on every verdict, a crash included. The post-merge arm requires this exact
+ * line on the merge_group check-run.
+ */
+export function queuePassRecord({ repository, pullRequest, headSha, groupHeadSha, baseSha } = {}) {
+  return `truthful-attribution-gate QUEUE-PASS v1 repository=${repository} pr=${pullRequest} head=${headSha} group=${groupHeadSha} base=${baseSha}`;
+}
+
+export function verifyQueueLanding({ checkRuns, runWorkflow = null, suiteFile, landedSha, parents, prNumber, prBaseRef,
+  prHeadSha, reviewedHeadSha, selfRun = null, repository = null, annotationsOf = null } = {}) {
+  const full = (v) => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
+  const no = (reason) => ({ ok: false, reason, groupHeadSha: null, baseSha: null });
+  if (!full(landedSha) || !full(reviewedHeadSha)) return no("the landed commit or the reviewed head is unknown");
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0 || typeof prBaseRef !== "string" || prBaseRef === "") return no("the pull request or its base branch is unknown");
+  if (prHeadSha !== reviewedHeadSha) return no("the reviewed head is not the pull request's head at merge");
+  if (!Array.isArray(parents) || !(parents.length === 1 || parents.length === 2) || !parents.every(full)) return no("the landed commit is not a one- or two-parent commit");
+  if (parents.length === 2 && parents[1] !== reviewedHeadSha) return no("the landed merge's second parent is not the reviewed head");
+  if (typeof runWorkflow !== "function") return no("no workflow-run reader");
+  if (typeof annotationsOf !== "function" || typeof repository !== "string" || repository === "") return no("no check-run annotation reader");
+  if (!selfRun || typeof selfRun.path !== "string" || selfRun.path === "") return no("this run's own caller workflow could not be read");
+  if (!Array.isArray(checkRuns)) return no("the landed commit's check-runs could not be read");
+  const contexts = suiteFile?.ok === true && Array.isArray(suiteFile.value?.requiredContexts)
+    ? suiteFile.value.requiredContexts.filter((c) => c && c.workflow === QUEUE_HEAD_GATE_WORKFLOW && typeof c.context === "string" && typeof c.pinned === "string")
+    : [];
+  if (contexts.length !== 1) return no(`the repository's gate-suite.json does not declare exactly one required context for ${QUEUE_HEAD_GATE_WORKFLOW}`);
+  const context = contexts[0].context;
+  const queued = [];
+  for (const run of checkRuns) {
+    if (!run || run.name !== context || (run.app?.slug || "") !== "github-actions") continue;
+    let runId = null;
+    for (const u of [run.html_url, run.details_url]) {
+      const m = String(u || "").match(/\/actions\/runs\/(\d+)(?:[/?#]|$)/);
+      if (m) { runId = m[1]; break; }
+    }
+    if (!runId) return no(`a check-run named ${context} on the landed commit names no Actions run`);
+    const wr = runWorkflow(runId);
+    if (!wr) return no(`the Actions run ${runId} behind a check-run named ${context} could not be read`);
+    if (wr.event !== "merge_group") continue;
+    const hint = parseQueueRef(wr.headBranch);
+    if (wr.headSha !== landedSha) return no(`the merge_group run ${runId} ran on ${String(wr.headSha).slice(0, 8)}, not on the landed commit`);
+    if (!hint || hint.number !== prNumber || hint.baseRef !== prBaseRef || hint.baseSha !== parents[0]) {
+      return no(`the merge_group run ${runId} was for queue branch ${String(wr.headBranch)}, not pull request #${prNumber} on ${prBaseRef} at ${parents[0].slice(0, 8)}`);
+    }
+    if (wr.path !== selfRun.path) return no(`the merge_group run ${runId} came from ${String(wr.path)}, not this run's caller workflow ${selfRun.path}`);
+    queued.push({ run, wr });
+  }
+  if (queued.length === 0) return no("no merge_group run of this gate ran on the landed commit");
+  const v = verifyGateArm(null, { suiteFile, checkRuns: queued.map((q) => q.run), reviewedHeadSha: landedSha, runWorkflow, contextsOnly: [context] });
+  if (!v.ok) return no(`this gate's merge_group run on the landed commit does not stand: ${v.reasons.join("; ")}`);
+  // The gate's own verdict, never the run's colour: every merge_group check-run
+  // of the latest attempt must carry the queue arm's pass record for exactly
+  // this pull request, reviewed head, landed commit and base.
+  const want = queuePassRecord({ repository, pullRequest: prNumber, headSha: reviewedHeadSha, groupHeadSha: landedSha, baseSha: parents[0] });
+  const latest = queued.filter((q) => q.wr.latestAttemptJobIds instanceof Set && q.wr.latestAttemptJobIds.has(String(q.run.id)));
+  if (latest.length === 0) return no("no merge_group check-run of the latest attempt ran on the landed commit");
+  for (const { run } of latest) {
+    let rows;
+    try { rows = annotationsOf(run.id); } catch { rows = null; }
+    if (!Array.isArray(rows)) return no(`the annotations of the merge_group check-run ${run.id} could not be read`);
+    if (!rows.some((a) => a && a.annotation_level === "notice" && a.message === want)) {
+      return no(`the merge_group check-run ${run.id} carries no queue pass record for pull request #${prNumber} at ${reviewedHeadSha.slice(0, 8)} on ${parents[0].slice(0, 8)} (a green run alone, e.g. in warn mode, is no proof)`);
+    }
+  }
+  return { ok: true, reason: null, groupHeadSha: landedSha, baseSha: parents[0] };
+}
+
 // ===========================================================================
 // §5 — content/diff binding (engineering#483 keystone). Rebinds an approval's
 // staleness from tree-exact to the reviewed CHANGE's content fingerprint, so a
@@ -1899,11 +2020,13 @@ export function binaryPathsOf(base, head, cwd = process.cwd(), { maxBuffer = 64 
  * when base/head is unresolvable or any git error occurs. A read whose output
  * passes `maxBuffer` also returns null, and calls `onReadLimit(maxBuffer)`.
  */
-export function contentFingerprint(base, head, cwd = process.cwd(), { maxBuffer = 64 * 1024 * 1024, onReadLimit = null } = {}) {
+export function contentFingerprint(base, head, cwd = process.cwd(), { maxBuffer = 64 * 1024 * 1024, onReadLimit = null, treeish = false } = {}) {
   if (!base || !head) return null;
+  // treeish: an endpoint may also be a bare TREE (a delegated receipt's merge
+  // tree is a tree, not a commit); git diff reads both the same way.
   for (const ref of [base, head]) {                 // both endpoints must resolve locally
     try {
-      execFileSync("git", ["--literal-pathspecs", "rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`], { stdio: "ignore", cwd });
+      execFileSync("git", ["--literal-pathspecs", "rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{${treeish ? "tree" : "commit"}}`], { stdio: "ignore", cwd });
     } catch { return null; }
   }
   const readFailed = (e) => {
@@ -3388,6 +3511,8 @@ export function makeGhClient({ repo } = {}) {
       return parseGhPageOutput(out);
     },
     listReviews(pr) { return ghApi(`/repos/${repo}/pulls/${pr}/reviews`, { shape: "array" }); },
+    // The annotations of ONE check-run (the queue arm's pass record is one).
+    checkRunAnnotations(id) { return ghApi(`/repos/${repo}/check-runs/${encodeURIComponent(id)}/annotations`, { shape: "array" }); },
     permissionOf(login) { return ghApi(`/repos/${repo}/collaborators/${login}/permission`); },
     // /check-runs returns { total_count, check_runs:[...] }; merge check_runs
     // across pages so callers ALWAYS receive a flat array of run objects.
@@ -3447,6 +3572,8 @@ export function makeGhClient({ repo } = {}) {
         runAttempt: data.run_attempt ?? null,
         path: typeof data.path === "string" ? data.path : null,
         event: typeof data.event === "string" ? data.event : null,
+        // the run's branch: for a merge_group run, the queue branch it ran on
+        headBranch: typeof data.head_branch === "string" ? data.head_branch : null,
         workflowId: data.workflow_id ?? null,
         // The run's OVERALL status/conclusion (latest attempt aggregate). A run is
         // conclusion=success ONLY if EVERY job (incl. the genuine reusable job)
@@ -4644,6 +4771,14 @@ export function analyzePreMerge(ctx) {
 // not authorize rebasing onto a later queue base or adding another pull request.
 function queuedDelegation(ctx) {
   const t = ctx.delegation?.receipt?.target, q = ctx.queueBinding, m = ctx.membership;
+  // A group on the receipt's own base binds by the exact merge tree; a group on a
+  // LATER base (another pull request ahead in line) binds only when the
+  // receipt's change is carried unchanged (receiptChangeCarried).
+  const sameBase = Boolean(t && q) && q.baseSha === t.base?.sha;
+  const carried = ctx.queueReceiptCarried;
+  const laterBase = Boolean(t && q) && !sameBase && carried?.ok === true
+    && carried.receiptBase === t.base?.sha && carried.groupBase === q.baseSha
+    && typeof q.groupHeadSha === "string" && carried.groupHead === q.groupHeadSha;
   const bound = ctx.apiBound === true && ctx.delegation?.ok === true && t && q
     && m?.status === "resolved" && m.candidates?.length === 1
     && t.repository === q.repository && t.pullRequest === m.number
@@ -4653,12 +4788,15 @@ function queuedDelegation(ctx) {
     && Number.isSafeInteger(t.repositoryId) && t.repositoryId > 0
     && q.pr.head?.repo?.id === t.repositoryId && q.pr.base?.repo?.id === t.repositoryId
     && q.pr.base?.ref === t.base.ref && q.pr.base?.repo?.full_name === t.repository
-    && q.baseSha === t.base.sha && q.headIsCheckout === true
-    && m.headAtEnqueue === t.headSha && queueShapeBound(q, m, t.base.sha)
-    && ctx.queueCandidate?.ok === true && ctx.queueCandidate.groupTree === t.mergeTree
-    && ctx.queueCandidate.expectedTree === t.mergeTree
+    && (sameBase || laterBase) && q.headIsCheckout === true
+    && m.headAtEnqueue === t.headSha && queueShapeBound(q, m, q.baseSha)
+    && ctx.queueCandidate?.ok === true
+    && (sameBase
+      ? ctx.queueCandidate.groupTree === t.mergeTree && ctx.queueCandidate.expectedTree === t.mergeTree
+      : ctx.queueCandidate.groupTree === ctx.queueCandidate.expectedTree)
     && canonicalAuthorization(queuePrIdentity(q.pr)) === canonicalAuthorization(queuePrIdentity(q.finalPr));
-  return { ok: Boolean(bound), reason: bound ? null : "authenticated delegation does not bind exactly this pull request, current head, frozen base and queue tree" };
+  const why = !sameBase && carried && carried.ok !== true && carried.reason ? ` (later queue base: ${carried.reason})` : "";
+  return { ok: Boolean(bound), reason: bound ? null : `authenticated delegation does not bind exactly this pull request, current head, frozen base and queue tree${why}` };
 }
 function queuePrIdentity(pr) {
   if (!pr) return null;
@@ -5046,6 +5184,7 @@ export function analyzePostMerge(ctx) {
   // would report that one fact N times (it can never be skipped: the range pass
   // always runs, and a failed binding reds the whole check).
   if (!isNonPrCorrection && !ctx.landedSiblingPass) {
+    const queueNote = ctx.queueLanding?.reason ? ` (not a proven merge-queue landing: ${ctx.queueLanding.reason})` : "";
     if (ctx.treeMatch === true) {
       // Byte-identical tree — the strongest proof; pass without a content recompute.
     } else if (ctx.contentMatch === true) {
@@ -5056,11 +5195,17 @@ export function analyzePostMerge(ctx) {
       // different behavior on a moved base — is caught by the mandatory post-merge
       // verify on the REAL merged SHA, the intended backstop for content binding's
       // intentionally weaker proof.)
+    } else if (ctx.queueLanding?.ok === true) {
+      // The landed commit IS a merge-group head whose merge_group run of this
+      // gate passed for this pull request at its queued head: the queue's own
+      // green test of the change on the current base is its proof (maintainer
+      // decision of 2026-12-23). A later queue base moves the tree and can move
+      // the fingerprint; the queue arm already judged that exact candidate.
     } else if (ctx.contentMatch === false) {
       // A PROVEN content divergence is never overridden — not even by a tree that
       // equals some other approved head (codex-converge HIGH: that would bless a
       // tree approved at head A while the approvals/contexts bound to head B).
-      findings.push({ code: "content-mismatch", severity: "error", message: `the landed change is not the reviewed change (content fingerprint differs) — the landed tree is not what was reviewed; approvals/contexts do not bind` });
+      findings.push({ code: "content-mismatch", severity: "error", message: `the landed change is not the reviewed change (content fingerprint differs) — the landed tree is not what was reviewed; approvals/contexts do not bind${queueNote}` });
     } else if (ctx.approvedTreeMatch === true) {
       // (§5d: with the resolver, the live approved heads are at most the reviewed head
       // itself — resolveApprovedHeads admits an older head A only as H, and only when the
@@ -5082,7 +5227,7 @@ export function analyzePostMerge(ctx) {
     } else if (ctx.treeMatch === false) {
       // Tree resolved and differs, and content could NOT be re-derived on both
       // sides to prove equivalence — preserve the tree-mismatch signal (fail closed).
-      findings.push({ code: "tree-mismatch", severity: "error", message: `tree(merged) != tree(reviewed head) — the landed tree is not what was reviewed; approvals/contexts do not bind` });
+      findings.push({ code: "tree-mismatch", severity: "error", message: `tree(merged) != tree(reviewed head) — the landed tree is not what was reviewed; approvals/contexts do not bind${queueNote}` });
     } else if (apiBound && (parsed.hasHumanArm || parsed.hasGateArm || parsed.hasDelegatedArm)) {
       // API bound but NEITHER tree NOR content could be resolved on both sides —
       // cannot confirm what landed == what was reviewed. Fail closed.
@@ -5304,7 +5449,11 @@ function parseArgs(argv) {
 }
 
 const GH = process.env.GITHUB_ACTIONS === "true";
-function annotate(level, msg, stream = process.stdout) { if (GH) stream.write(`::${level}::${msg.replace(/\n/g, " ")}\n`); }
+// One workflow-command line. Every line break (\n and \r alike) is flattened, so
+// no message text (a finding quoting branch or record text) can start a second
+// command line, for example a forged queue pass record from a warn-mode run.
+export function annotationLine(level, msg) { return `::${level}::${String(msg).replace(/[\r\n]/g, " ")}\n`; }
+function annotate(level, msg, stream = process.stdout) { if (GH) stream.write(annotationLine(level, msg)); }
 function emitStepSummary(lines) {
   const f = process.env.GITHUB_STEP_SUMMARY;
   if (!f) return;
@@ -5515,7 +5664,7 @@ function main() {
       apiSkippedReason = `no API context (--repo / GITHUB_REPOSITORY) — the queue membership could not be resolved; failing closed`;
     } else {
       try {
-        ctx.queueBinding = { repository: repo, baseSha: groupBaseSha, headIsCheckout,
+        ctx.queueBinding = { repository: repo, baseSha: groupBaseSha, groupHeadSha, headIsCheckout,
           parents: parentsOf(groupHeadSha), pulls: client.pullsForCommit(groupHeadSha) };
         ctx.membership = resolveQueuedPr({
           groupHeadSha,
@@ -5589,7 +5738,19 @@ function main() {
           ctx.delegation = hasTrailer && (!declared.authorization || declared.errors.length)
             ? { ok: false, reasons: ["declared authorization record is malformed"] }
             : verifyDelegatedReceipt({ repository: repo, pullRequest: prNumber, expectedHead: ctx.reviewedHeadSha,
-              arm: "pre-merge", record: declared.authorization, mergeTree: mergedTreeOf });
+              arm: "pre-merge", record: declared.authorization, mergeTree: mergedTreeOf,
+              // The pull request ahead in line may land while this group waits: the
+              // live base branch then moved past the receipt's base, but only along
+              // this group's own base (maintainer decision of 2026-12-23).
+              baseAdvance: (live, target) => typeof groupBaseSha === "string" && live !== target.base.sha
+                && isAncestorOf(target.base.sha, live) === true && isAncestorOf(live, groupBaseSha) === true });
+          // Another pull request ahead in line: the group is built on a later base
+          // than the receipt's. It binds only when the receipt's change is carried
+          // unchanged (maintainer decision of 2026-12-23).
+          const rt = ctx.delegation?.ok === true ? ctx.delegation.receipt?.target : null;
+          if (rt && rt.base?.sha !== groupBaseSha) {
+            ctx.queueReceiptCarried = receiptChangeCarried({ receiptBase: rt.base?.sha, mergeTree: rt.mergeTree, groupBase: groupBaseSha, groupHead: groupHeadSha });
+          }
         }
         ctx.queueBinding.pr = pr;
         ctx.queueBinding.finalPr = client.pr(prNumber);
@@ -5703,13 +5864,38 @@ function main() {
           approvalAt: ctx.approvalAt,
         });
         ctx.reviewedHeadSha = rh.headSha;
+        // A MERGE-QUEUE landing (maintainer decision of 2026-12-23): the landed
+        // commit is a merge-group head, which this gate's merge_group run already
+        // judged for this pull request at its queued head. Read once, and only
+        // when a binding below needs it; anything unreadable fails closed.
+        let queueLandingMemo = null;
+        const queueLandingOf = () => {
+          if (queueLandingMemo) return queueLandingMemo;
+          try {
+            const resolveRun = makeRunWorkflowResolver(client);
+            queueLandingMemo = verifyQueueLanding({ checkRuns: client.checkRunsFor(mergedSha), runWorkflow: resolveRun, suiteFile: repoSuite,
+              landedSha: mergedSha, parents: parentsOf(mergedSha), prNumber, prBaseRef: pr.base?.ref, prHeadSha: pr.head?.sha,
+              reviewedHeadSha: ctx.reviewedHeadSha, selfRun: selfRunId && resolveRun ? resolveRun(selfRunId) : null,
+              repository: repo, annotationsOf: (id) => client.checkRunAnnotations(id) });
+          } catch (e) {
+            queueLandingMemo = { ok: false, reason: `the merge-queue landing could not be read (${String(e?.message || "failed").slice(0, 200)})` };
+          }
+          return queueLandingMemo;
+        };
         const authorization = parseTrailers(message).authorization;
         if (authorization) {
           // A deleted branch may require the immutable pull head ref for the
           // mechanical tree proof. This fetch cannot grant authorization.
           if (!hasCommitLocally(ctx.reviewedHeadSha)) fetchPrHeadRef(prNumber);
           ctx.delegation = verifyDelegatedReceipt({ repository: repo, pullRequest: prNumber, expectedHead: ctx.reviewedHeadSha,
-            arm: "post-merge", record: authorization, mergedSha, mergeTree: mergedTreeOf });
+            arm: "post-merge", record: authorization, mergedSha, mergeTree: mergedTreeOf,
+            queueLanded: ({ landed, target }) => {
+              const ql = queueLandingOf();
+              if (ql.ok !== true || landed.sha !== ql.groupHeadSha || landed.parents[0] !== ql.baseSha) return false;
+              if (landed.parents.length === 2 && landed.parents[1] !== target.headSha) return false;
+              if (ql.baseSha === target.base.sha) return landed.tree === target.mergeTree;
+              return receiptChangeCarried({ receiptBase: target.base.sha, mergeTree: target.mergeTree, groupBase: ql.baseSha, groupHead: landed.sha }).ok === true;
+            } });
         }
         ctx.approvedHeads = rh.approvedHeads;
         ctx.checkRuns = client.checkRunsFor(ctx.reviewedHeadSha);
@@ -5854,6 +6040,8 @@ function main() {
           ctx.approvalAt = makeApprovalAt({ read: (endpoint) => client.get(endpoint), readPage: (endpoint) => client.getPage(endpoint), slug: repo, pr: prNumber,
             anchor: landing.base, ensureLocal: approvalEnsureLocal });
         }
+        // The tree bridge's third proof: a landed merge-group head the queue arm passed.
+        if (ctx.treeMatch !== true && ctx.contentMatch !== true) ctx.queueLanding = queueLandingOf();
         ctx.apiBound = true;
       } catch (e) { apiSkippedReason = `GitHub API unavailable (${e.message}) — anti-fabrication checks skipped; record grammar/structure only`; ctx.apiBound = false; }
     } else {
@@ -5905,6 +6093,12 @@ function main() {
   const annotationStream = format === "json" ? process.stderr : process.stdout;
   for (const f of findings) annotate(f.severity === "error" ? "warning" : "notice", `truthful-attribution [${f.code}] ${f.message}`, annotationStream);
   if (apiSkippedReason) annotate("notice", `truthful-attribution: ${apiSkippedReason}`, annotationStream);
+  // The queue arm's pass record (verifyQueueLanding reads it after the landing):
+  // written only for an enforce-mode verdict that emitted a verified binding.
+  if (arm === "merge-group" && mode === "enforce" && queueBinding && findings.length === 0 && !apiSkippedReason) {
+    annotate("notice", queuePassRecord({ repository: queueBinding.repository, pullRequest: queueBinding.pullRequest, headSha: queueBinding.headSha,
+      groupHeadSha: queueBinding.groupHeadSha, baseSha: queueBinding.baseSha }), annotationStream);
+  }
   const summary = [`## truthful-attribution-gate (${mode.toUpperCase()})`, "", `Arm: \`${arm}\`${result.highRisk ? " · **high-risk path touched**" : ""}`, ""];
   if (manifestRules.length) summary.push(...manifestRules.map((m) => `- Manifest rule: ${m.detail}`), "");
   if (apiSkippedReason) summary.push(`> ${apiSkippedReason}`, "");
