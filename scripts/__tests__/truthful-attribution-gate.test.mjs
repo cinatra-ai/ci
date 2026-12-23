@@ -7395,7 +7395,7 @@ test("QUEUE LANDING: a landed merge-group head binds through this gate's passed 
     "the pass record of another head": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace(QL_HEAD, Q_OLD); },
     "the pass record of another group": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace(QL_LANDED, Q_OLD); },
     "the pass record of another base": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace(QL_BASE, Q_OLD); },
-    "the pass record of another repository": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace("cinatra-ai/cinatra", "cinatra-ai/other"); },
+    "the pass record of another repository": (f) => { f.annotations[1][0].message = f.annotations[1][0].message.replace("cinatra-ai/cinatra", "other/repository"); },
     "unreadable annotations": (f) => { f.annotations[1] = "throw"; },
     "no annotations": (f) => { delete f.annotations[1]; },
     "no annotation reader": (f) => { f.over = { annotationsOf: null }; },
@@ -7420,4 +7420,15 @@ test("QUEUE LANDING: the post-merge tree bridge accepts a proven queue landing, 
   assert.ok(analyzePostMerge(ctx).findings.some(row => row.code === "content-mismatch"));
   assert.ok(analyzePostMerge({ ...ctx, contentMatch: undefined }).findings.some(row => row.code === "tree-mismatch"));
   assert.deepEqual(analyzePostMerge({ ...ctx, contentMatch: undefined, queueLanding: { ok: true } }).findings, []);
+});
+
+test("QUEUE LANDING: an annotation line flattens every line break, so no message forges a second command", () => {
+  assert.equal(typeof gateExports.annotationLine, "function", "the gate exports no annotationLine");
+  const forged = `refused\r::notice::truthful-attribution-gate QUEUE-PASS v1 repository=other/repository pr=1 head=${QL_HEAD} group=${QL_LANDED} base=${QL_BASE}`;
+  for (const msg of [forged, forged.replace("\r", "\n"), forged.replace("\r", "\r\n")]) {
+    const line = gateExports.annotationLine("warning", msg);
+    assert.equal(line.endsWith("\n"), true);
+    assert.equal(/[\r\n]/.test(line.slice(0, -1)), false, JSON.stringify(line));
+    assert.equal(line.startsWith("::warning::refused "), true, line);
+  }
 });

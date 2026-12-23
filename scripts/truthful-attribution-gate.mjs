@@ -5449,7 +5449,11 @@ function parseArgs(argv) {
 }
 
 const GH = process.env.GITHUB_ACTIONS === "true";
-function annotate(level, msg, stream = process.stdout) { if (GH) stream.write(`::${level}::${msg.replace(/\n/g, " ")}\n`); }
+// One workflow-command line. Every line break (\n and \r alike) is flattened, so
+// no message text (a finding quoting branch or record text) can start a second
+// command line, for example a forged queue pass record from a warn-mode run.
+export function annotationLine(level, msg) { return `::${level}::${String(msg).replace(/[\r\n]/g, " ")}\n`; }
+function annotate(level, msg, stream = process.stdout) { if (GH) stream.write(annotationLine(level, msg)); }
 function emitStepSummary(lines) {
   const f = process.env.GITHUB_STEP_SUMMARY;
   if (!f) return;
