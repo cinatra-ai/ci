@@ -1666,6 +1666,129 @@ export function resolveQueueCandidate({
   };
 }
 
+// ---------------------------------------------------------------------------
+// SQUASH-SHAPED merge groups. A queue whose merge method is SQUASH builds the
+// candidate as ONE commit on the base: the group head has a single parent (the
+// base) and the queued head is NOT among its parents, so the structural binding
+// above can never resolve it. For that shape only, the pull request is taken
+// from the queue branch's own name (`gh-readonly-queue/<base>/pr-<n>-<base sha>`)
+// as a HINT, never as proof: the bind holds only when
+//   - the group head has exactly one parent and it is the group's base;
+//   - the hint's base sha is that same base, and its base branch the PR's base;
+//   - the queue's pull-request list names no other pull request or head;
+// and the caller then still requires the group head's TREE to equal the PR's
+// head merged onto the base (resolveQueueCandidate), the approval at that head,
+// and the same gate's own success on that head (verifySquashHeadGate). A hint
+// that points at another pull request therefore fails on the tree; a head that
+// moved after enqueue fails on the tree or on the final read of the PR.
+// ---------------------------------------------------------------------------
+
+/** Parse a merge-queue branch ref. null for anything that is not one. */
+export function parseQueueRef(ref) {
+  const m = /^(?:refs\/heads\/)?gh-readonly-queue\/(.+)\/pr-([1-9][0-9]{0,9})-([0-9a-f]{40})$/.exec(String(ref ?? ""));
+  if (!m) return null;
+  const number = Number(m[2]);
+  return Number.isSafeInteger(number) ? { baseRef: m[1], number, baseSha: m[3] } : null;
+}
+
+/**
+ * Resolve a SQUASH-shaped merge group to its pull request. `pr` is the pull
+ * request the ref hint names, as read from the API. Returns the same shape as
+ * resolveQueuedPr plus `shape: "squash"`; anything that does not bind is
+ * `unresolved` with a `reason`.
+ */
+export function resolveSquashQueuedPr({ groupHeadSha = null, baseSha = null, parents = [], queuePulls = [], refHint = null, pr = null } = {}) {
+  const no = (reason) => ({ status: "unresolved", number: null, pr: null, headAtEnqueue: null, groupHeadSha, candidates: [], shape: "squash", reason });
+  const full = (s) => typeof s === "string" && /^[0-9a-f]{40}$/.test(s);
+  const base = typeof baseSha === "string" ? baseSha.toLowerCase() : null;
+  if (!full(base)) return no("the merge group's base is unknown");
+  if (!Array.isArray(parents) || parents.length !== 1 || String(parents[0]).toLowerCase() !== base) {
+    return no("the group head is not a single commit on the group's base");
+  }
+  if (!refHint || !Number.isSafeInteger(refHint.number) || refHint.number <= 0) return no("the queue branch names no pull request");
+  if (refHint.baseSha !== base) return no(`the queue branch names base ${String(refHint.baseSha).slice(0, 8)}, not the group's base ${base.slice(0, 8)}`);
+  const head = typeof pr?.head?.sha === "string" ? pr.head.sha.toLowerCase() : null;
+  if (!pr || Number(pr.number) !== refHint.number || !full(head)) return no(`pull request #${refHint.number} named by the queue branch could not be read`);
+  if (pr.base?.ref !== refHint.baseRef) return no(`pull request #${refHint.number} targets ${pr.base?.ref}, not the queue's base branch ${refHint.baseRef}`);
+  if (!Array.isArray(queuePulls)) return no("the queue's pull-request list could not be read");
+  for (const p of queuePulls) {
+    if (Number(p?.number) !== refHint.number || String(p?.head?.sha ?? "").toLowerCase() !== head) {
+      return no(`the queue's pull-request list names #${p?.number} at ${String(p?.head?.sha ?? "").slice(0, 8)}, not #${refHint.number} at ${head.slice(0, 8)}`);
+    }
+  }
+  const candidate = { number: refHint.number, pr, headAtEnqueue: head };
+  return { status: "resolved", ...candidate, groupHeadSha, candidates: [candidate], shape: "squash", refHint };
+}
+
+/**
+ * A squash group's candidate is a new commit; the queued head itself was judged
+ * by this same gate before enqueue. The bind requires that judgement, read with
+ * the SAME identity rules a Gate-suite record's contexts get (verifyGateArm):
+ * the repository's gate-suite.json must declare this gate's context with its
+ * pinned reusable workflow, and the freshest run of exactly that workflow on the
+ * head (latest attempt, whole run successful) must have passed. A job that
+ * merely carries the gate's name never satisfies it.
+ */
+export const QUEUE_HEAD_GATE_WORKFLOW = "cinatra-ai/ci/.github/workflows/truthful-attribution-gate.yml";
+export function verifySquashHeadGate({ checkRuns, headSha, suiteFile, runWorkflow = null } = {}) {
+  const want = typeof headSha === "string" && /^[0-9a-f]{40}$/.test(headSha) ? headSha : null;
+  if (!want) return { ok: false, reason: "the queued head is unknown — failing closed" };
+  if (!Array.isArray(checkRuns)) return { ok: false, reason: "the queued head's check-runs could not be read — failing closed" };
+  const contexts = suiteFile?.ok === true && Array.isArray(suiteFile.value?.requiredContexts)
+    ? suiteFile.value.requiredContexts.filter((c) => c && c.workflow === QUEUE_HEAD_GATE_WORKFLOW && typeof c.context === "string" && typeof c.pinned === "string")
+    : [];
+  if (contexts.length !== 1) {
+    return { ok: false, reason: `the repository's gate-suite.json does not declare exactly one required context for ${QUEUE_HEAD_GATE_WORKFLOW} — this gate's run on the queued head cannot be identified` };
+  }
+  const v = verifyGateArm(null, { suiteFile, checkRuns, reviewedHeadSha: want, runWorkflow, contextsOnly: [contexts[0].context] });
+  if (v.ok) return { ok: true, reason: null };
+  return { ok: false, reason: `this gate's own run on the queued head ${want.slice(0, 8)} does not stand: ${v.reasons.join("; ")}` };
+}
+
+/**
+ * The head AT ENQUEUE of a squash group. The group carries no commit of the
+ * pull request, and neither the queue branch (it names the base) nor the
+ * merge_group event names the queued head. The queue's own record does: the
+ * pull request's timeline holds the time it was added to the queue. The head
+ * read now is the head at enqueue only when the platform's readings of its
+ * arrival (headArrivalVerdict, the same reading the approvals get) place it
+ * strictly BEFORE that latest enqueue, and the head branch has not moved since
+ * (collectHeadArrival refuses a branch whose newest push is not this head). A
+ * head that arrived after the enqueue, a commit-message-only amend included, is
+ * refused; so is a queue record whose newest entry is a removal.
+ */
+export function verifySquashEnqueuedHead({ read, readPage, slug, pr, head } = {}) {
+  try {
+    const rows = readPagedList(readPage, `/repos/${slug}/issues/${pr}/timeline?per_page=${HEAD_HISTORY_PAGE}`, "pull request timeline");
+    const queue = rows.filter((r) => r && QUEUE_TIMELINE_EVENTS.includes(r.event));
+    if (queue.length === 0) return { ok: false, reason: "the pull request's timeline holds no merge-queue entry" };
+    const at = queue.map((r) => canonicalTime(r.created_at));
+    const last = Math.max(...at);
+    const newest = queue.filter((r, i) => at[i] === last);
+    if (newest.some((r) => r.event !== "added_to_merge_queue")) return { ok: false, reason: "the pull request's newest merge-queue entry is a removal" };
+    const enqueuedAt = newest[0].created_at;
+    const readings = collectHeadArrival(read, { slug, pr, head, readPage });
+    const verdict = headArrivalVerdict(enqueuedAt, readings);
+    if (verdict.ok !== true) return { ok: false, reason: `the head ${head.slice(0, 8)} is not shown to be the head the queue took at ${enqueuedAt} (${verdict.line})` };
+    return { ok: true, reason: null, enqueuedAt };
+  } catch (e) {
+    return { ok: false, reason: `the head at enqueue cannot be read (${String(e?.message || "failed").slice(0, 200)})` };
+  }
+}
+
+/** The structural part of a queue binding, for a merge-shaped or a squash-shaped group. */
+export function queueShapeBound(q, m, baseSha) {
+  if (!q || !m) return false;
+  if (m.shape === "squash") {
+    return m.refHint?.number === m.number && m.refHint.baseSha === baseSha
+      && typeof m.refHint.baseRef === "string" && q.pr?.base?.ref === m.refHint.baseRef && q.finalPr?.base?.ref === m.refHint.baseRef
+      && Array.isArray(q.pulls) && q.pulls.every((p) => p?.number === m.number && p.head?.sha === m.headAtEnqueue)
+      && q.parents?.length === 1 && q.parents[0] === baseSha;
+  }
+  return q.pulls?.length === 1 && q.pulls[0].number === m.number && q.pulls[0].head?.sha === m.headAtEnqueue
+    && q.parents?.length === 2 && q.parents[0] === baseSha && q.parents[1] === m.headAtEnqueue;
+}
+
 // ===========================================================================
 // §5 — content/diff binding (engineering#483 keystone). Rebinds an approval's
 // staleness from tree-exact to the reviewed CHANGE's content fingerprint, so a
@@ -1979,6 +2102,8 @@ const HEAD_READ_STAMP = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z
 const HEAD_READ_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const HEAD_READ_MAX_PAGES = 30;
 /** The timeline's issue-event types: GitHub's published list (its issue-event-types page). A name outside it refuses the reading. */
+// The merge queue's own timeline entries (real on every queued pull request, absent from the published list).
+export const QUEUE_TIMELINE_EVENTS = Object.freeze(["added_to_merge_queue", "removed_from_merge_queue"]);
 export const TIMELINE_EVENTS = Object.freeze([
   "assigned", "automatic_base_change_failed", "automatic_base_change_succeeded", "base_ref_changed", "closed", "commented",
   "committed", "connected", "convert_to_draft", "converted_to_discussion", "cross-referenced", "demilestoned", "deployed",
@@ -2396,7 +2521,10 @@ export function collectHeadArrival(read, { slug, pr, head, readPage }) {
   // event must carry its time and a full commit (or none).
   const timeline = readPagedList(readPage, `/repos/${slug}/issues/${pr}/timeline?per_page=${HEAD_HISTORY_PAGE}`, "pull request timeline");
   const events = [], commits = new Set();
-  for (const row of timeline.map((raw) => parseArrivalRow("timeline", raw, "a pull request timeline row"))) {
+  // A queued pull request's timeline also carries the merge queue's own entries,
+  // which the published event list does not name; they move no head and are passed over.
+  const published = timeline.filter((raw) => !(raw && typeof raw === "object" && QUEUE_TIMELINE_EVENTS.includes(raw.event)));
+  for (const row of published.map((raw) => parseArrivalRow("timeline", raw, "a pull request timeline row"))) {
     if (row.event === "committed") { commits.add(row.sha); continue; }   // it moves the head, but carries only the commit's own dates: it names, never dates
     if (!HEAD_REF_EVENTS.includes(row.event)) continue;
     const at = canonicalTime(row.created_at);
@@ -3502,7 +3630,7 @@ function waitedPhrase(waitedMs) {
   return `it was still unconcluded after re-polling for ${Math.round(waitedMs / 1000)}s`;
 }
 
-export function verifyGateArm(parsed, { suiteFile, checkRuns, now = Date.now(), reviewedHeadSha = null, runWorkflow = null, selfRunId = null, waitedMs = null }) {
+export function verifyGateArm(parsed, { suiteFile, checkRuns, now = Date.now(), reviewedHeadSha = null, runWorkflow = null, selfRunId = null, waitedMs = null, contextsOnly = null }) {
   const reasons = [];
   const warnings = [];
   // Contexts that have not concluded yet (transient — the caller may re-poll).
@@ -3525,7 +3653,14 @@ export function verifyGateArm(parsed, { suiteFile, checkRuns, now = Date.now(), 
     reasons.push(`cannot read .github/gate-suite.json at the merged SHA (${suiteFile?.reason || "missing"}) — gate arm cannot be verified`);
     return finish();
   }
-  const suite = suiteFile.value;
+  // contextsOnly: verify ONLY the named required contexts on the head, with the
+  // same identity and freshness rules; no record (suite id, Accountable) and no
+  // audit is judged, as no record is being verified (the squash queue reading).
+  const only = Array.isArray(contextsOnly) ? contextsOnly : null;
+  const suite = only && Array.isArray(suiteFile.value?.requiredContexts)
+    ? { ...suiteFile.value, requiredContexts: suiteFile.value.requiredContexts.filter((c) => only.includes(c?.context)) }
+    : suiteFile.value;
+  if (!only) {
   if (parsed.gateSuite.suite !== suite.suiteId || parsed.gateSuite.version !== suite.version) {
     reasons.push(`Gate-suite trailer '${parsed.gateSuite.suite}@${parsed.gateSuite.version}' != committed suite '${suite.suiteId}@${suite.version}'`);
   }
@@ -3548,6 +3683,7 @@ export function verifyGateArm(parsed, { suiteFile, checkRuns, now = Date.now(), 
   }
   if (parsed.accountable.email !== acc.email) {
     reasons.push(`Accountable email '${parsed.accountable.email}' != gate-suite.json accountable email '${acc.email}'`);
+  }
   }
   // requiredContexts MUST be a non-empty array — a suite file with matching
   // id/version/accountable but no required contexts cannot bless a merge (fail
@@ -4013,6 +4149,7 @@ export function verifyGateArm(parsed, { suiteFile, checkRuns, now = Date.now(), 
   // auditEvidence must be a NON-EMPTY STRING (a URL pointer per §4). A non-string
   // (object/array) must NOT pass via String() coercion (codex round-3 HIGH:
   // `String({})` is "[object Object]", non-empty).
+  if (only) return finish();
   if (typeof suite.auditEvidence !== "string" || suite.auditEvidence.trim() === "") {
     reasons.push(`gate-suite.json auditEvidence must be a non-empty string URL pointer — §4 requires recorded evidence alongside lastAuditedAt (a fresh audit date with no/invalid evidence is not an audit); the gate arm fails closed. The human arm (tier=maintainer Reviewed-by) stays available.`);
   }
@@ -4509,8 +4646,6 @@ function queuedDelegation(ctx) {
   const t = ctx.delegation?.receipt?.target, q = ctx.queueBinding, m = ctx.membership;
   const bound = ctx.apiBound === true && ctx.delegation?.ok === true && t && q
     && m?.status === "resolved" && m.candidates?.length === 1
-    && q.pulls?.length === 1 && q.pulls[0].number === m.number
-    && q.pulls[0].head?.sha === m.headAtEnqueue
     && t.repository === q.repository && t.pullRequest === m.number
     && t.headSha === m.headAtEnqueue && t.headSha === ctx.reviewedHeadSha
     && q.pr?.number === t.pullRequest && q.pr.head?.sha === t.headSha
@@ -4519,7 +4654,7 @@ function queuedDelegation(ctx) {
     && q.pr.head?.repo?.id === t.repositoryId && q.pr.base?.repo?.id === t.repositoryId
     && q.pr.base?.ref === t.base.ref && q.pr.base?.repo?.full_name === t.repository
     && q.baseSha === t.base.sha && q.headIsCheckout === true
-    && q.parents?.length === 2 && q.parents[0] === t.base.sha && q.parents[1] === t.headSha
+    && m.headAtEnqueue === t.headSha && queueShapeBound(q, m, t.base.sha)
     && ctx.queueCandidate?.ok === true && ctx.queueCandidate.groupTree === t.mergeTree
     && ctx.queueCandidate.expectedTree === t.mergeTree
     && canonicalAuthorization(queuePrIdentity(q.pr)) === canonicalAuthorization(queuePrIdentity(q.finalPr));
@@ -4543,10 +4678,10 @@ function verifiedQueueBinding(ctx, groupHeadSha) {
   const positive = value => Number.isSafeInteger(value) && value > 0;
   if (!(ctx.apiBound === true && authority?.ok === true && candidate?.ok === true
     && m?.status === "resolved" && m.candidates?.length === 1 && positive(m.number)
-    && q?.headIsCheckout === true && q.pulls?.length === 1
-    && q.pulls[0].number === m.number && q.pulls[0].head?.sha === m.headAtEnqueue
+    && q?.headIsCheckout === true
     && full(groupHeadSha) && full(q.baseSha) && full(m.headAtEnqueue)
-    && q.parents?.length === 2 && q.parents[0] === q.baseSha && q.parents[1] === m.headAtEnqueue
+    && queueShapeBound(q, m, q.baseSha)
+    && (m.shape !== "squash" || (ctx.squashHeadGate?.ok === true && ctx.squashEnqueuedHead?.ok === true))
     && full(candidate.groupTree) && candidate.groupTree === candidate.expectedTree
     && q.pr?.number === m.number && q.pr.state === "open" && q.pr.merged === false && q.pr.draft === false
     && q.pr.head?.sha === m.headAtEnqueue && typeof q.pr.head?.ref === "string" && q.pr.head.ref.length > 0
@@ -4576,9 +4711,23 @@ export function analyzeMergeGroup(ctx) {
     findings.push({
       code: "queue-membership-unresolved",
       severity: "error",
-      message: `no pull request could be bound to this merge group from the group head's parents and the queue's pull-request list — failing closed`,
+      message: `no pull request could be bound to this merge group from the group head's parents and the queue's pull-request list${membership.reason ? ` (squash-shaped group: ${membership.reason})` : ""} — failing closed`,
     });
   } else {
+    if (membership.shape === "squash" && ctx.squashHeadGate?.ok !== true) {
+      findings.push({
+        code: "queue-squash-head-gate",
+        severity: "error",
+        message: `pull request #${membership.number}: ${ctx.squashHeadGate?.reason || "this gate's own verdict on the queued head could not be read"} — a squash-shaped group binds only a head this gate already passed; failing closed`,
+      });
+    }
+    if (membership.shape === "squash" && ctx.squashEnqueuedHead?.ok !== true) {
+      findings.push({
+        code: "queue-squash-enqueued-head",
+        severity: "error",
+        message: `pull request #${membership.number}: ${ctx.squashEnqueuedHead?.reason || "the head at enqueue could not be read"} — a squash-shaped group binds only the head the queue took; failing closed`,
+      });
+    }
     const ah = authority;
     if (!ah || ah.ok !== true) {
       findings.push({
@@ -5373,6 +5522,17 @@ function main() {
           parents: ctx.queueBinding.parents,
           queuePulls: ctx.queueBinding.pulls,
         });
+        // A SQUASH-shaped group (one parent: the base) never carries the queued
+        // head among its parents; the queue branch's name is then the hint, and
+        // the bind is proven below by the tree, the approval and the head's gate.
+        const refHint = parseQueueRef(process.env.GITHUB_REF);
+        if (ctx.membership.status === "unresolved" && ctx.queueBinding.parents.length === 1 && refHint) {
+          let hinted = null;
+          if (refHint.baseSha === groupBaseSha) { try { hinted = client.pr(refHint.number); } catch { hinted = null; } }
+          ctx.membership = resolveSquashQueuedPr({ groupHeadSha, baseSha: groupBaseSha, parents: ctx.queueBinding.parents,
+            queuePulls: ctx.queueBinding.pulls, refHint, pr: hinted });
+          if (ctx.membership.status === "resolved" && !hasCommitLocally(ctx.membership.headAtEnqueue)) fetchPrHeadRef(refHint.number);
+        }
       } catch (e) {
         apiSkippedReason = `GitHub API unavailable (${e.message}) — the queue membership could not be resolved; failing closed`;
       }
@@ -5419,6 +5579,11 @@ function main() {
         ctx.queueCandidate = resolveQueueCandidate({
           groupHeadSha, baseSha: groupBaseSha, prHeadSha: ctx.membership.headAtEnqueue,
         });
+        if (ctx.membership.shape === "squash") {
+          ctx.squashHeadGate = verifySquashHeadGate({ checkRuns: ctx.checkRuns, headSha: ctx.membership.headAtEnqueue, suiteFile: repoSuite, runWorkflow: ctx.runWorkflow });
+          ctx.squashEnqueuedHead = verifySquashEnqueuedHead({ read: (endpoint) => client.get(endpoint), readPage: (endpoint) => client.getPage(endpoint),
+            slug: repo, pr: prNumber, head: ctx.membership.headAtEnqueue });
+        }
         if (ctx.delegationRequested) {
           const hasTrailer = /^Merge-authorization:/im.test(pr.body || "");
           ctx.delegation = hasTrailer && (!declared.authorization || declared.errors.length)

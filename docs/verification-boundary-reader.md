@@ -52,6 +52,18 @@ qualified-review path still permits a fork head and records its repository ID.
 Delegation continues to require the existing v1 receipt's same-repository head,
 frozen base and tree. Invalid declared delegation cannot fall back to a review.
 
+A queue with the SQUASH merge method builds the group head as one commit on
+the base, so `parents` is then `[baseSha]` alone. The engine reads the pull
+request number from the queue branch name (`GITHUB_REF`,
+`gh-readonly-queue/<base>/pr-<n>-<base sha>`) as a hint only. It binds the
+pull request only when the hint names the group's base, the queue's
+pull-request list names no other pull request or head, the group tree equals
+the pull request's head merged onto the base, the approval or receipt holds at
+that head, the head arrived before the pull request's newest merge-queue entry
+(an addition) and has not moved since, and this gate's own run of its pinned
+reusable workflow, as the repository's gate-suite.json declares it, already
+concluded success on that head. Any mismatch fails closed. A merge-shaped group keeps the two parents `[baseSha, headSha]`.
+
 Warning, offline, failed, pre-merge and post-merge reports carry a null binding.
 A consumer must execute its pinned engine itself, require successful enforce
 output and matching requested group/repository identities, and repeat its reads
