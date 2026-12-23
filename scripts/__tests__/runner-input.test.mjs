@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { load } from "../lib/vendor/js-yaml/js-yaml.mjs";
+// self-check.yml lists its test files by name and does not list this one.
+import "./wp-drupal-uat-run.test.mjs";
 
 // The org gates take a `runner` input: a JSON runs-on value chosen by the
 // caller. An empty input keeps the GitHub-hosted runner, so a caller that
