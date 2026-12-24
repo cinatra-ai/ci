@@ -456,7 +456,54 @@ export function parseTrailers(message) {
     hasHumanArm: reviewed.length > 0,
     hasGateArm: Boolean(gateSuite && accountable),
     hasDelegatedArm: Boolean(authorization),
+    // Every line of the record paragraph as it stands, whatever its key; only the
+    // co-author lines, which the platform adds itself, are not part of the record.
+    recordLines: block.filter((l) => !PLATFORM_COAUTHOR_RE.test(l)).map((l) => l.trimEnd()),
   };
+}
+
+/** True when two parsed records hold the same lines, each as often; their order does not matter. */
+function sameRecord(a, b) {
+  const lines = (p) => (Array.isArray(p?.recordLines) && p.recordLines.length > 0 ? JSON.stringify([...p.recordLines].sort()) : null);
+  return lines(a) !== null && lines(a) === lines(b);
+}
+
+// The line the platform writes between the pull request body and its own
+// `Co-authored-by:` lines when a merge queue squashes several commits.
+const SQUASH_SEPARATOR = "---------";
+const PLATFORM_COAUTHOR_RE = /^Co-authored-by:[ \t]+\S.*$/;
+/** A line that asks for the delegated arm: the trailer, or the pointer in a pull request body. */
+const DELEGATION_LINE_RE = /^Merge[ -]authorization:/im;
+
+/**
+ * Read the record of a commit the PLATFORM built by squashing a pull request.
+ *
+ * For a pull request with several commits the platform writes the body, then a
+ * paragraph that is one line of nine dashes, then its `Co-authored-by:` lines.
+ * parseTrailers takes the dashes for the record paragraph and finds no record.
+ * This reads past that one paragraph, and only in that exact form: the record
+ * paragraph (it holds an `Assisted-by:` line), one empty line, the dashes line, one empty line, and nothing but
+ * `Co-authored-by:` lines to the end. Every other message, a second dashes line
+ * or any other text after the dashes included, is read by parseTrailers as it
+ * stands. The record itself is parsed and judged in full either way.
+ *
+ * Used for the squash-shaped merge-group head and for the landed commit, which
+ * is that same commit. The pre-merge arm never calls it.
+ */
+export function parseSquashTrailers(message) {
+  const src = String(message);
+  const lines = src.split("\n");
+  let end = lines.length;
+  while (end > 0 && lines[end - 1] === "") end--;
+  let tail = end;
+  while (tail > 0 && PLATFORM_COAUTHOR_RE.test(lines[tail - 1])) tail--;
+  const dashes = tail - 2;
+  if (tail === end || dashes < 2 || lines[tail - 1] !== "" || lines[dashes] !== SQUASH_SEPARATOR || lines[dashes - 1] !== "") return parseTrailers(src);
+  let start = dashes - 1;
+  while (start > 0 && lines[start - 1].trim() !== "") start--;
+  const record = lines.slice(start, dashes - 1);
+  if (!record.some((l) => /^Assisted-by:/.test(l)) || record.some((l) => /^-+[ \t]*$/.test(l))) return parseTrailers(src);
+  return parseTrailers([...lines.slice(0, dashes), ...lines.slice(tail)].join("\n"));
 }
 
 /**
@@ -1612,24 +1659,36 @@ export function resolveQueuedPr({ groupHeadSha = null, parents = [], queuePulls 
  * §5d rule (submitted after the head arrived, or the enqueued head a plain
  * forward of the head it was submitted at with the same own change), whatever
  * its commit_id reads.
+ *
+ * `absent` is true only when the approvals were READ and none counts at the
+ * enqueued head. An approval whose time, commit, reviewer permission (missing, or
+ * a value this gate does not know) or standing at the head could not be read, or
+ * that ties with another decision of its reviewer, leaves it false: not knowing
+ * is not absence.
  */
 export function verifyQueuedApprovedHead({ headAtEnqueue, reviews, prAuthorLogin = null, permissionByLogin = null, approvalAt = null } = {}) {
   const want = typeof headAtEnqueue === "string" && headAtEnqueue !== "" ? headAtEnqueue.toLowerCase() : null;
-  if (!want) return { ok: false, approvedHeads: [], reason: `the queued pull request's head at enqueue is unknown — failing closed` };
-  if (!Array.isArray(reviews)) return { ok: false, approvedHeads: [], reason: `the queued pull request's reviews could not be read — failing closed` };
+  if (!want) return { ok: false, absent: false, approvedHeads: [], reason: `the queued pull request's head at enqueue is unknown — failing closed` };
+  if (!Array.isArray(reviews)) return { ok: false, absent: false, approvedHeads: [], reason: `the queued pull request's reviews could not be read — failing closed` };
   if (typeof approvalAt === "function") {
     const read = projectReviews(reviews);
-    if (read.problem) return { ok: false, approvedHeads: [], reason: `the queued pull request's reviews read malformed (${read.problem}) — failing closed` };
+    if (read.problem) return { ok: false, absent: false, approvedHeads: [], reason: `the queued pull request's reviews read malformed (${read.problem}) — failing closed` };
     const rows = qualifiedLatestApprovals(read.rows, { prAuthorLogin, permissionByLogin, strict: true }).sort((a, b) => b.t - a.t);
     const approvedHeads = [...new Set(rows.map(({ r }) => r.commit_id))];
-    if (rows.length === 0) return { ok: false, approvedHeads, reason: `no live, qualified approval stands on the queued pull request (enqueued head ${want.slice(0, 8)})` };
+    const loginOf = (r) => String(r.user?.login ?? "").toLowerCase();
+    const tied = (r) => read.rows.some((o) => ["CHANGES_REQUESTED", "DISMISSED"].includes(o.state)
+      && loginOf(o) === loginOf(r) && submittedOf(o) === submittedOf(r));
+    const unread = read.rows.some((r) => r.state === "APPROVED" && loginOf(r) !== String(prAuthorLogin ?? "").toLowerCase()
+      && (submittedOf(r) === null || typeof r.commit_id !== "string" || !isKnownPermission(permissionByLogin?.[r.user?.login]) || tied(r)));
+    if (rows.length === 0) return { ok: false, absent: !unread, approvedHeads, reason: `no live, qualified approval stands on the queued pull request (enqueued head ${want.slice(0, 8)})` };
     const answers = rows.map(({ r, login }) => ({ login, at: approvalAt(r, want) }));
-    if (answers.some(({ at }) => at && at.ok === true)) return { ok: true, approvedHeads, reason: null };
-    return { ok: false, approvedHeads, reason: `no qualified approval counts at the enqueued head ${want.slice(0, 8)}: ${answers.map(({ login, at }) => `@${login}: ${(at && at.reason) || "it could not be read"}`).join("; ")}` };
+    if (answers.some(({ at }) => at && at.ok === true)) return { ok: true, absent: false, approvedHeads, reason: null };
+    const settled = answers.every(({ at }) => at?.ok === false && at.unreadable === false);
+    return { ok: false, absent: !unread && settled, approvedHeads, reason: `no qualified approval counts at the enqueued head ${want.slice(0, 8)}: ${answers.map(({ login, at }) => `@${login}: ${(at && at.reason) || "it could not be read"}`).join("; ")}` };
   }
   const approvedHeads = resolveApprovedHeads(reviews, { prAuthorLogin, permissionByLogin });
   if (approvedHeads.length === 0) {
-    return { ok: false, approvedHeads, reason: `no live, qualified approval stands on the queued pull request (enqueued head ${want.slice(0, 8)})` };
+    return { ok: false, absent: false, approvedHeads, reason: `no live, qualified approval stands on the queued pull request (enqueued head ${want.slice(0, 8)})` };
   }
   if (!approvedHeads.some((h) => String(h).toLowerCase() === want)) {
     return {
@@ -1638,7 +1697,7 @@ export function verifyQueuedApprovedHead({ headAtEnqueue, reviews, prAuthorLogin
       reason: `the standing approval sits at ${String(approvedHeads[0]).slice(0, 8)} but the enqueued head is ${want.slice(0, 8)} — the head moved after the approval`,
     };
   }
-  return { ok: true, approvedHeads, reason: null };
+  return { ok: true, absent: false, approvedHeads, reason: null };
 }
 
 /**
@@ -3622,13 +3681,19 @@ export function makeGhClient({ repo } = {}) {
   };
 }
 
+/** The repository permissions GitHub answers, by rank. `none` is an answer (an account without access) and meets no tier. */
+const PERMISSION_ORDER = Object.freeze({ none: -1, read: 0, triage: 1, write: 2, maintain: 3, admin: 4 });
+/** True only for a permission of that list: any other answer says nothing about the reviewer's standing. */
+function isKnownPermission(permission) {
+  return typeof permission === "string" && Object.hasOwn(PERMISSION_ORDER, permission);
+}
+
 /** Map a GitHub repo-permission ("admin"/"maintain"/"write"/"read") to a tier. */
 export function permissionMeetsTier(permission, tier) {
   // maintainer tier requires admin/maintain; peer requires write (or higher).
-  const order = { read: 0, triage: 1, write: 2, maintain: 3, admin: 4 };
-  const have = order[permission] ?? -1;
-  if (tier === "maintainer") return have >= order.maintain;
-  if (tier === "peer") return have >= order.write;
+  const have = isKnownPermission(permission) ? PERMISSION_ORDER[permission] : -1;
+  if (tier === "maintainer") return have >= PERMISSION_ORDER.maintain;
+  if (tier === "peer") return have >= PERMISSION_ORDER.write;
   return false;
 }
 
@@ -4598,6 +4663,7 @@ export function inBranchCorrectionCover({ rangeIdentities = [], messageBySha = {
  */
 export function analyzePreMerge(ctx) {
   const findings = [];
+  let gateSuite = null;   // the declared Gate-suite's one verdict; the queue arm reads it, never a second verifier
   const delegationRequested = Boolean(ctx.delegationRequested || ctx.declaredAuthorization);
   const delegated = delegationRequested && ctx.apiBound === true && ctx.delegation?.ok === true;
   if (delegationRequested && !delegated) findings.push({ code: "merge-authorization-unverifiable", severity: "error",
@@ -4631,7 +4697,8 @@ export function analyzePreMerge(ctx) {
       // scan of the range (a later commit mentioning this SHA in its body must
       // not satisfy this commit's missing Assisted-by).
       const msg = (ctx.messageBySha && ctx.messageBySha[id.sha]) || "";
-      const p = parseTrailers(msg);
+      // The queue arm names the one commit the platform squashed itself.
+      const p = ctx.squashGroupHeadSha && id.sha === ctx.squashGroupHeadSha ? parseSquashTrailers(msg) : parseTrailers(msg);
       const named = p.assisted.some((a) => !a.isNone);
       if (!named) {
         // §6b: the record may instead be in the BRANCH — a later commit of this
@@ -4732,6 +4799,7 @@ export function analyzePreMerge(ctx) {
       // reporting. Absent it, the pure single-shot verifier is used unchanged.
       const verifyArm = ctx.verifyGateArm || verifyGateArm;
       const v = verifyArm(ctx.declaredGateArm, { suiteFile: ctx.suiteFile || { ok: false, reason: "no committed gate-suite.json" }, checkRuns: ctx.checkRuns, now: ctx.now, reviewedHeadSha: ctx.reviewedHeadSha, runWorkflow: ctx.runWorkflow, selfRunId: ctx.selfRunId });
+      gateSuite = { ok: v.ok === true, headSha: ctx.reviewedHeadSha };
       if (!v.ok) findings.push({ code: "gate-suite-fabricated", severity: "error", message: `Gate-suite arm fails verification: ${v.reasons.join("; ")}` });
       for (const w of v.warnings || []) findings.push({ code: "gate-suite-audit-stale", severity: "warning", message: w });
       for (const n of v.notes || []) findings.push({ code: "gate-suite-self-reference", severity: "warning", message: n });
@@ -4747,7 +4815,7 @@ export function analyzePreMerge(ctx) {
     if (!vb.ok) findings.push({ code: "gate-suite-version-not-bumped", severity: "error", message: vb.reason });
   }
 
-  return { findings, highRisk: hr.highRisk, highRiskMatched: hr.matched, highRiskManifest: hr.manifest };
+  return { findings, highRisk: hr.highRisk, highRiskMatched: hr.matched, highRiskManifest: hr.manifest, highRiskErrors: hr.errors, gateSuite };
 }
 
 
@@ -4798,6 +4866,59 @@ function queuedDelegation(ctx) {
   const why = !sameBase && carried && carried.ok !== true && carried.reason ? ` (later queue base: ${carried.reason})` : "";
   return { ok: Boolean(bound), reason: bound ? null : `authenticated delegation does not bind exactly this pull request, current head, frozen base and queue tree${why}` };
 }
+/**
+ * What lands under the machine arm is the squash commit's own message, not the
+ * pull request body that was judged, and nobody approved either. So the message
+ * must carry the judged record whole: the same record lines, each as often, and
+ * no other claim. Returns the refusal, or null.
+ */
+function landedRecordRefusal(ctx) {
+  const m = ctx.membership;
+  if (m?.shape !== "squash") return null;   // a merge-shaped group lands no message made from the body
+  const message = (ctx.messageBySha || {})[m.groupHeadSha];
+  if (typeof message !== "string" || message.trim() === "") return "the group commit's message could not be read";
+  if (/^[ \t]*Reviewed-by[ \t]*:/im.test(message)) return "the group commit's message declares a Reviewed-by";
+  if (DELEGATION_LINE_RE.test(message)) return "the group commit's message declares a delegation";
+  const landed = parseSquashTrailers(message);
+  if (landed.errors.length > 0) return `the group commit's record is malformed (${landed.errors.join("; ")})`;
+  if (landed.hasGateArm !== true || !sameRecord(landed, ctx.declaredGateArm)) return "the group commit's message does not carry the record that was judged";
+  return null;
+}
+/**
+ * The machine arm in the queue: a declared Gate-suite admits a pull request that
+ * needs no human approval. `record` is analyzePreMerge's result for this same
+ * context, so the Gate-suite verdict is that arm's own. Every condition must be
+ * read as true; the first one that is not names the refusal.
+ */
+function queuedGateSuite(ctx, record) {
+  const head = ctx.membership?.headAtEnqueue;
+  const declared = ctx.declaredRecord;
+  const refusal =
+    ctx.apiBound !== true ? "the pull request could not be read"
+    : ctx.approvedHeadCheck?.absent !== true ? "the approvals were not read as absent at the enqueued head"
+    : !declared || !Array.isArray(declared.errors) ? "the declared record was not read"
+    : declared.reviewedBy !== false || (ctx.declaredReviewedBy || []).length > 0 ? "the record declares a Reviewed-by"
+    : declared.errors.length > 0 ? `the declared record is malformed (${declared.errors.join("; ")})`
+    : ctx.changedSetMeasured !== true ? "the changed files could not be measured"
+    : !Array.isArray(ctx.changedFiles) || ctx.changedFiles.length === 0 ? "the changed-file set is empty"
+    : record.highRisk !== false || record.highRiskErrors.length > 0 ? "the change is high-risk, or its classification failed"
+    : typeof head !== "string" || record.gateSuite?.headSha !== head || record.gateSuite.ok !== true ? "the Gate-suite does not verify at the enqueued head"
+    : landedRecordRefusal(ctx);
+  return { ok: refusal === null, reason: refusal };
+}
+/** The one authority a queued pull request is admitted by: { name, ok, reason }. */
+function queueAuthority(ctx, record) {
+  const approval = ctx.approvedHeadCheck;
+  if (approval?.ok === true || !ctx.declaredGateArm) return { name: "review", ok: approval?.ok === true, reason: approval?.reason || null };
+  const machine = queuedGateSuite(ctx, record);
+  if (machine.ok) return { name: "gate-suite", ok: true, reason: null };
+  return { name: "gate-suite", ok: false,
+    reason: `${approval?.reason || "the approved head at enqueue could not be verified — failing closed"}; the declared Gate-suite does not admit it: ${machine.reason}` };
+}
+/** Only a warning or a notice leaves the queue binding standing; an unknown severity blocks. */
+export function blocksQueueBinding(finding) {
+  return finding?.severity !== "warning" && finding?.severity !== "notice";
+}
 function queuePrIdentity(pr) {
   if (!pr) return null;
   return { number: pr.number, body: pr.body, state: pr.state, merged: pr.merged,
@@ -4808,10 +4929,8 @@ function queuePrIdentity(pr) {
 // A current API-bound result for callers, never an alternate authority input.
 // The review path permits a fork head; the delegated predicate already requires
 // both repositories to be the receipt's exact repository.
-function verifiedQueueBinding(ctx, groupHeadSha) {
+function verifiedQueueBinding(ctx, groupHeadSha, authority) {
   const q = ctx.queueBinding, m = ctx.membership, candidate = ctx.queueCandidate;
-  const delegated = Boolean(ctx.delegationRequested || ctx.declaredAuthorization);
-  const authority = delegated ? queuedDelegation(ctx) : ctx.approvedHeadCheck;
   const full = value => typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
   const positive = value => Number.isSafeInteger(value) && value > 0;
   if (!(ctx.apiBound === true && authority?.ok === true && candidate?.ok === true
@@ -4830,13 +4949,20 @@ function verifiedQueueBinding(ctx, groupHeadSha) {
   return { schema: "cinatra.queue-binding/v1", repository: q.repository, repositoryId: q.pr.base.repo.id,
     pullRequest: m.number, headSha: m.headAtEnqueue, headRepositoryId: q.pr.head.repo.id,
     baseRef: q.pr.base.ref, baseSha: q.baseSha, groupHeadSha, parents: [...q.parents],
-    groupTree: candidate.groupTree, authority: delegated ? "delegated-v1" : "review" };
+    groupTree: candidate.groupTree, authority: authority.name };
 }
 export function analyzeMergeGroup(ctx) {
   const findings = [];
   const delegationRequested = Boolean(ctx.delegationRequested || ctx.declaredAuthorization);
-  const authority = delegationRequested ? queuedDelegation(ctx) : ctx.approvedHeadCheck;
   const membership = ctx.membership || { status: "unresolved", number: null, candidates: [] };
+  const delegation = delegationRequested ? { name: "delegated-v1", ...queuedDelegation(ctx) } : null;
+  // A valid receipt for a different group must not satisfy the delegated
+  // high-risk alternative; invalid declared authority never falls back to a
+  // review or to a Gate-suite.
+  const record = analyzePreMerge({ ...ctx,
+    squashGroupHeadSha: membership.status === "resolved" && membership.shape === "squash" ? membership.groupHeadSha : null,
+    ...(delegation && !delegation.ok ? { delegation: { ok: false, reasons: [delegation.reason || "queue authority unavailable"] } } : {}) });
+  const authority = delegation || queueAuthority(ctx, record);
 
   if (membership.status === "ambiguous") {
     const names = (membership.candidates || []).map((c) => `#${c.number}`).join(", ");
@@ -4886,12 +5012,9 @@ export function analyzeMergeGroup(ctx) {
     }
   }
 
-  // A valid receipt for a different group must not satisfy the delegated
-  // high-risk alternative; invalid declared authority never falls back to review.
-  const record = analyzePreMerge(delegationRequested && !authority?.ok
-    ? { ...ctx, delegation: { ok: false, reasons: [authority?.reason || "queue authority unavailable"] } } : ctx);
   return {
     findings: [...findings, ...record.findings],
+    authority,
     highRisk: record.highRisk,
     highRiskMatched: record.highRiskMatched,
     highRiskManifest: record.highRiskManifest,
@@ -5118,7 +5241,8 @@ export function classifyLandedShape({ mergedSha, prMergeCommitSha, prCommitMessa
  */
 export function analyzePostMerge(ctx) {
   const findings = [];
-  const parsed = parseTrailers(ctx.message);
+  // A rebase landing's commits are the author's own, never a platform squash.
+  const parsed = ctx.landedRange ? parseTrailers(ctx.message) : parseSquashTrailers(ctx.message);
   const arm = classifyArm(parsed);
   // apiBound: were the anti-fabrication inputs (PR reviews, permissions, the
   // reviewed head, check-runs, committed suite) actually available? When a
@@ -5569,7 +5693,7 @@ function main() {
     if (client && args.pr) {
       try {
         const pr = client.pr(args.pr);
-        ctx.delegationRequested = /^Merge authorization:|^Merge-authorization:/im.test(pr.body || "");
+        ctx.delegationRequested = DELEGATION_LINE_RE.test(pr.body || "");
         ctx.prAuthorLogin = pr.user?.login;
         ctx.reviewedHeadSha = args["head-sha"] || pr.head?.sha;
         ctx.reviews = checkedReviews(client.listReviews(args.pr));
@@ -5658,6 +5782,7 @@ function main() {
           try { const info = mergeInfoOf(id.sha); if (info) ctx.mergeInfoBySha[id.sha] = info; } catch { /* not content-free */ }
         }
         ctx.parentSuiteFile = jsonFileAtRef(groupBaseSha, ".github/gate-suite.json");
+        ctx.changedSetMeasured = true;
       } catch { /* leave the empty, fail-closed defaults */ }
     }
     if (!client) {
@@ -5700,8 +5825,10 @@ function main() {
         // The verification-boundary record is read off the pull request body by
         // the SAME parser the pre-merge arm uses.
         const declared = parseTrailers(pr.body || "");
-        ctx.delegationRequested = /^Merge authorization:|^Merge-authorization:/im.test(pr.body || "");
+        ctx.delegationRequested = DELEGATION_LINE_RE.test(pr.body || "");
         ctx.declaredAuthorization = declared.authorization;
+        // Any line that starts like a Reviewed-by claims a review, well-formed or not.
+        ctx.declaredRecord = { errors: declared.errors, reviewedBy: /^[ \t]*Reviewed-by[ \t]*:/im.test(pr.body || "") };
         if (declared.reviewed.length) ctx.declaredReviewedBy = declared.reviewed;
         if (declared.hasGateArm) ctx.declaredGateArm = declared;
         ctx.permissionByLogin = {};
@@ -5761,8 +5888,8 @@ function main() {
       }
     }
     result = analyzeMergeGroup(ctx);
-    if (mode === "enforce" && !apiSkippedReason && result.findings.length === 0) {
-      queueBinding = verifiedQueueBinding(ctx, groupHeadSha);
+    if (mode === "enforce" && !apiSkippedReason && !result.findings.some(blocksQueueBinding)) {
+      queueBinding = verifiedQueueBinding(ctx, groupHeadSha, result.authority);
       if (!queueBinding) result.findings.push({ code: "queue-binding-unverifiable", severity: "error",
         message: "a complete current pull-request identity and ordered group tree could not be bound" });
     }
@@ -5839,7 +5966,7 @@ function main() {
         // excludes dismissed ones) feed the tree-equality fallback below.
         ctx.approverLogins = [...new Set(ctx.reviews.filter((r) => r.state === "APPROVED").map((r) => r.user?.login).filter(Boolean))];
         ctx.permissionByLogin = {};
-        for (const login of [...ctx.approverLogins, ...parseTrailers(message).reviewed.map((r) => r.login)]) {
+        for (const login of [...ctx.approverLogins, ...parseSquashTrailers(message).reviewed.map((r) => r.login)]) {
           if (!login || ctx.permissionByLogin[login] !== undefined) continue;
           try { ctx.permissionByLogin[login] = client.permissionOf(login).permission; } catch { /* unknown */ }
         }
@@ -5882,7 +6009,7 @@ function main() {
           }
           return queueLandingMemo;
         };
-        const authorization = parseTrailers(message).authorization;
+        const authorization = parseSquashTrailers(message).authorization;
         if (authorization) {
           // A deleted branch may require the immutable pull head ref for the
           // mechanical tree proof. This fetch cannot grant authorization.
@@ -6095,7 +6222,7 @@ function main() {
   if (apiSkippedReason) annotate("notice", `truthful-attribution: ${apiSkippedReason}`, annotationStream);
   // The queue arm's pass record (verifyQueueLanding reads it after the landing):
   // written only for an enforce-mode verdict that emitted a verified binding.
-  if (arm === "merge-group" && mode === "enforce" && queueBinding && findings.length === 0 && !apiSkippedReason) {
+  if (arm === "merge-group" && mode === "enforce" && queueBinding && !findings.some(blocksQueueBinding) && !apiSkippedReason) {
     annotate("notice", queuePassRecord({ repository: queueBinding.repository, pullRequest: queueBinding.pullRequest, headSha: queueBinding.headSha,
       groupHeadSha: queueBinding.groupHeadSha, baseSha: queueBinding.baseSha }), annotationStream);
   }
