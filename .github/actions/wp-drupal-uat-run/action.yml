@@ -30,6 +30,8 @@ inputs:
       and of drupal-mcp-connector, as cloned into extensions/ at their pinned
       commits; dev-services/compose.yml when a pinned commit has only that.
       A connector without either file fails the run; it never falls back to core.
+      It needs a new checkout: the plugin and the module are copied once into the
+      folders the sites mount, and a run that finds such a folder stops.
     required: false
     default: core
   suite-config:

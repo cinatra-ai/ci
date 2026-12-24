@@ -6,9 +6,12 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -75,25 +78,53 @@ test("wp-drupal-uat-run: an unknown sites-from is refused before anything else",
 
 const WP = "extensions/cinatra-ai/wordpress-mcp-connector/cinatra/dev/services";
 const DRUPAL = "extensions/cinatra-ai/drupal-mcp-connector/cinatra/dev/services";
+/** From one of these two folders to the root of the checkout. */
+const UP = "../../../../../../";
 /** The same path in a connector whose pinned commit is older than the move. */
 const older = (file) => file.replace("/cinatra/dev/services", "/dev-services");
+const service = (mount) => `services:\n  site:\n    image: "example:1"\n    volumes:\n      - "${mount}"\n`;
+/** The two compose files with these sources for the mount of the plugin and of the module. */
+const composeFiles = (plugin, module) => ({
+  [`${WP}/compose.yml`]: `# WordPress\nname: wp-site\n${service(`${plugin}:/plugins/cinatra`)}`,
+  [`${DRUPAL}/compose.yml`]: `name: "drupal-site" # quoted\n${service(`${module}:/modules/cinatra`)}`,
+});
 const FILES = {
-  [`${WP}/compose.yml`]: "# WordPress\nname: wp-site\nservices: {}\n",
-  [`${DRUPAL}/compose.yml`]: 'name: "drupal-site" # quoted\nservices: {}\n',
-  "dev/wordpress-plugin/cinatra.php": "",
-  "dev/drupal-module/cinatra/cinatra.module": "",
+  ...composeFiles("${WORDPRESS_DEV_PLUGIN_DIR:-./wordpress-plugin}", "${DRUPAL_DEV_MODULE_DIR:-./drupal-module}"),
+  "dev/wordpress-plugin/cinatra.php": "the plugin",
+  "dev/drupal-module/cinatra/cinatra.module": "the module",
 };
+const WRITTEN_OUT = { ...FILES, ...composeFiles("./wordpress-plugin", "./drupal-module") };
 
+// Like a real site, it has the plugin or module only when the folder that the
+// compose file mounts holds it.
 const DOCKER = `#!/usr/bin/env bash
 echo "$PWD|$*|$WORDPRESS_DEV_PLUGIN_DIR|$DRUPAL_DEV_MODULE_DIR" >> "$CALLS"
+mounts() { eval "source=$(sed -nE 's|^ +- "(.*):/.*|\\1|p' compose.yml)"; [ -f "$source/$1" ]; }
 case "$*" in
   *"$FAIL_ON"*) exit 1 ;;
-  *pm:list*) echo "$MODULES" ;;
+  *is-active*) mounts cinatra.php ;;
+  *pm:list*) if mounts cinatra.module; then echo "$MODULES"; fi ;;
 esac
 `;
 
-/** Run the script in a checkout with `files` and `links`; Docker fails for a call that contains `failOn`. */
-function start({ files = FILES, links = {}, failOn = "no such call", modules = "node\ncinatra" } = {}) {
+/** Everything in a folder, a link not followed: its path, and its kind, identity and content. */
+function tree(root) {
+  return new Map(
+    readdirSync(root, { recursive: true, withFileTypes: true }).map((entry) => {
+      const full = path.join(entry.parentPath, entry.name);
+      const content = entry.isSymbolicLink() ? readlinkSync(full) : entry.isFile() ? readFileSync(full, "utf8") : "a folder";
+      return [path.relative(root, full), `${lstatSync(full).ino} ${content}`];
+    }),
+  );
+}
+
+/**
+ * Run the script in a checkout with `files` and `links`; Docker fails for a call
+ * that contains `failOn`. No run may delete or change anything that stood in the
+ * checkout; `added` is what it wrote. `after` gets the checkout's folder before it
+ * is removed, and a function that runs the script there again.
+ */
+function start({ files = FILES, links = {}, failOn = "no such call", modules = "node\ncinatra", after } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "uat-sites-")));
   try {
     for (const [file, text] of Object.entries({ ...files, "bin/docker": DOCKER })) {
@@ -106,20 +137,28 @@ function start({ files = FILES, links = {}, failOn = "no such call", modules = "
     }
     chmodSync(path.join(root, "bin/docker"), 0o755);
     const calls = path.join(root, "calls");
-    const { status, stdout, stderr } = spawnSync("bash", [SCRIPT], {
-      cwd: root,
-      encoding: "utf8",
-      env: {
-        PATH: `${path.join(root, "bin")}:${process.env.PATH}`,
-        CALLS: calls,
-        FAIL_ON: failOn,
-        MODULES: modules,
-        COMPOSE_PROJECT_NAME: "of-the-caller",
-      },
-    });
+    const run = () =>
+      spawnSync("bash", [SCRIPT], {
+        cwd: root,
+        encoding: "utf8",
+        env: {
+          PATH: `${path.join(root, "bin")}:${process.env.PATH}`,
+          CALLS: calls,
+          FAIL_ON: failOn,
+          MODULES: modules,
+          COMPOSE_PROJECT_NAME: "of-the-caller",
+        },
+      });
+    const before = tree(root);
+    const { status, stdout, stderr } = run();
+    const now = tree(root);
+    for (const [file, was] of before) assert.equal(now.get(file), was, `${file} is as it was`);
+    const added = [...now.keys()].filter((file) => !before.has(file) && file !== "calls");
+    after?.(root, run);
     const lines = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [];
     return {
       status,
+      added,
       out: stdout + stderr,
       calls: lines.map((line) => {
         const [cwd, args, plugin, module] = line.replaceAll(root, "ROOT").split("|");
@@ -140,14 +179,130 @@ test("start-connector-sites: core's services, then each site under its file's ow
     calls.map(({ cwd, args }) => [cwd, args]),
     [
       ["ROOT", "compose --profile wayflow up -d"],
-      [`ROOT/${WP}`, `${wordpress} up -d --wait --wait-timeout 600`],
-      [`ROOT/${DRUPAL}`, `${drupal} up -d --wait --wait-timeout 600`],
+      [`ROOT/${WP}`, `${wordpress} up -d --force-recreate --wait --wait-timeout 600`],
+      [`ROOT/${DRUPAL}`, `${drupal} up -d --force-recreate --wait --wait-timeout 600`],
       [`ROOT/${WP}`, `${wordpress} exec -T wordpress wp plugin is-active cinatra --allow-root`],
       [`ROOT/${DRUPAL}`, `${drupal} exec -T drupal drush --root=/drupal/web pm:list --status=enabled --field=name`],
     ],
   );
-  assert.equal(calls[1].plugin, "ROOT/dev/wordpress-plugin");
-  assert.equal(calls[2].module, "ROOT/dev/drupal-module/cinatra");
+  assert.equal(calls[1].plugin, `ROOT/${WP}/wordpress-plugin`);
+  assert.equal(calls[2].module, `ROOT/${DRUPAL}/drupal-module`);
+});
+
+/** `after` for start(): each mounted folder is a real one with a copy of its clone, and the clone is intact. */
+const copiesStand = (place = (file) => file) => (root) => {
+  for (const [folder, clone, file, text] of [
+    [`${WP}/wordpress-plugin`, "dev/wordpress-plugin", "cinatra.php", "the plugin"],
+    [`${DRUPAL}/drupal-module`, "dev/drupal-module/cinatra", "cinatra.module", "the module"],
+  ]) {
+    const mounted = path.join(root, place(folder));
+    assert.ok(lstatSync(mounted).isDirectory(), `${mounted} is a real folder`);
+    assert.deepEqual(readdirSync(mounted), [file]);
+    assert.equal(readFileSync(path.join(mounted, file), "utf8"), text);
+    assert.equal(readFileSync(path.join(root, clone, file), "utf8"), text);
+  }
+};
+
+test("start-connector-sites: a mount that is written out holds the clone too, in the new and in the old folder", () => {
+  for (const place of [(file) => file, older]) {
+    const files = Object.fromEntries(Object.entries(WRITTEN_OUT).map(([file, text]) => [place(file), text]));
+    const { status, out } = start({ files, after: copiesStand(place) });
+    assert.equal(status, 0, out);
+  }
+});
+
+test("start-connector-sites: a mounted folder that already exists in any form is refused", () => {
+  for (const mounted of [`${WP}/wordpress-plugin`, `${DRUPAL}/drupal-module`]) {
+    for (const place of [(file) => file, older]) {
+      const target = place(mounted);
+      const base = Object.fromEntries(Object.entries(WRITTEN_OUT).map(([file, text]) => [place(file), text]));
+      for (const { files = {}, links } of [
+        { files: { [`${target}/left/sentinel`]: "keep" } },
+        { files: { [target]: "a file" } },
+        { files: { "elsewhere/sentinel": "keep" }, links: { [target]: path.relative(path.dirname(target), "elsewhere") } },
+        { links: { [target]: "nowhere" } },
+      ]) {
+        const { status, out, calls, added } = start({ files: { ...base, ...files }, links });
+        assert.equal(status, 1, out);
+        assert.ok(out.includes(`::error::${target} already exists.`), out);
+        assert.deepEqual({ calls, added }, { calls: [], added: [] });
+      }
+    }
+  }
+});
+
+test("start-connector-sites: a second run in the same checkout is refused and changes nothing", () => {
+  const { status, out, calls } = start({
+    files: WRITTEN_OUT,
+    after: (root, run) => {
+      const first = tree(root);
+      const again = run();
+      assert.equal(again.status, 1);
+      assert.match(again.stdout, /wordpress-plugin already exists/);
+      assert.deepEqual(tree(root), first);
+    },
+  });
+  assert.equal(status, 0, out);
+  assert.equal(calls.length, 5);
+});
+
+test("start-connector-sites: a site folder reached through a link is refused", () => {
+  for (const services of [WP, DRUPAL]) {
+    const connector = path.dirname(path.dirname(path.dirname(services)));
+    for (const [link, below, layout] of [
+      [services, "", services],
+      [path.dirname(services), "services/", services],
+      [connector, "cinatra/dev/services/", services],
+      [older(services), "", older(services)],
+      [connector, "dev-services/", older(services)],
+    ]) {
+      const behind = `elsewhere/${below}`;
+      const files = {
+        ...Object.fromEntries(Object.entries(WRITTEN_OUT).filter(([file]) => !file.startsWith(`${services}/`))),
+        [`${behind}compose.yml`]: WRITTEN_OUT[`${services}/compose.yml`],
+      };
+      const links = { [link]: path.relative(path.dirname(link), "elsewhere") };
+      const { status, out, calls, added } = start({ files, links });
+      assert.equal(status, 1, out);
+      assert.ok(out.includes(`::error::${layout} is reached through a link`), out);
+      assert.deepEqual({ calls, added }, { calls: [], added: [] });
+    }
+  }
+});
+
+test("start-connector-sites: a folder that appears with the first copy is never taken for the second site", () => {
+  // Drupal's new folder leads into the WordPress mount, where nothing stands yet, so
+  // the old folder is taken. The plugin then brings a link to a folder elsewhere there.
+  const files = {
+    ...Object.fromEntries(
+      Object.entries(WRITTEN_OUT).map(([file, text]) => [file.startsWith(DRUPAL) ? older(file) : file, text]),
+    ),
+    "elsewhere/compose.yml": WRITTEN_OUT[`${DRUPAL}/compose.yml`],
+    "elsewhere/drupal-module/sentinel": "keep",
+  };
+  const { status, out, calls } = start({
+    files,
+    links: { [DRUPAL]: `../../../../../${WP}/wordpress-plugin/later`, "dev/wordpress-plugin/later": `${UP}../elsewhere` },
+    after: (root) => {
+      assert.ok(existsSync(path.join(root, DRUPAL, "compose.yml")), "the new folder has a compose file now");
+      assert.deepEqual(readdirSync(path.join(root, "elsewhere/drupal-module")), ["sentinel"]);
+    },
+  });
+  assert.equal(status, 0, out);
+  assert.deepEqual(startedFrom(calls), [`${WP}/compose.yml`, older(`${DRUPAL}/compose.yml`)]);
+  assert.ok(calls.slice(1).every(({ cwd }) => [`ROOT/${WP}`, `ROOT/${older(DRUPAL)}`].includes(cwd)));
+});
+
+test("start-connector-sites: a clone reached through a link is refused", () => {
+  for (const clone of ["dev/wordpress-plugin", "dev/drupal-module/cinatra", "dev/drupal-module"]) {
+    const files = Object.fromEntries(
+      Object.entries(WRITTEN_OUT).map(([file, text]) => [file.startsWith(`${clone}/`) ? file.replace(clone, "elsewhere") : file, text]),
+    );
+    const { status, out, calls, added } = start({ files, links: { [clone]: path.relative(path.dirname(clone), "elsewhere") } });
+    assert.equal(status, 1, out);
+    assert.match(out, /::error::dev\/\S+ is reached through a link/);
+    assert.deepEqual({ calls, added }, { calls: [], added: [] });
+  }
 });
 
 test("start-connector-sites: nothing starts when a compose file, its name or a clone is missing", () => {
@@ -194,6 +349,10 @@ test("start-connector-sites: a broken file in the new folder is refused, never r
     for (const [broken, message] of [
       [{ files: { ...files, [file]: "" } }, `The compose file of ${connector} has no top-level name.`],
       [{ files: { ...files, [`${file}/a-folder`]: "" } }, `The compose file of ${connector} is not a regular file.`],
+      [
+        { files: { ...files, "elsewhere.yml": FILES[file] }, links: { [file]: `${UP}elsewhere.yml` } },
+        `The compose file of ${connector} is not a regular file.`,
+      ],
       [{ files, links: { [file]: "nowhere.yml" } }, `The compose file of ${connector} is not a regular file.`],
     ]) {
       const { status, out, calls } = start(broken);
