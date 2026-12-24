@@ -2,7 +2,9 @@
 set -euo pipefail
 
 # Starts core's own services and the two test sites, each site from the compose
-# file of its connector: extensions/cinatra-ai/<connector>/dev-services/compose.yml.
+# file of its connector:
+# extensions/cinatra-ai/<connector>/cinatra/dev/services/compose.yml, or
+# dev-services/compose.yml there when the pinned commit is older than the move.
 # Run it in the root folder of a cinatra checkout, after the connectors, the
 # WordPress plugin and the Drupal module are cloned.
 #
@@ -22,7 +24,17 @@ fail() {
   exit 1
 }
 
-compose_file() { echo "$ROOT/extensions/cinatra-ai/$1/dev-services/compose.yml"; }
+# <connector>: the file in the new folder when anything stands there, also a broken
+# one or a dangling link, so check_site refuses it; else the one in the old folder.
+compose_file() {
+  local connector="$ROOT/extensions/cinatra-ai/$1"
+  local file="$connector/cinatra/dev/services/compose.yml"
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    echo "$file"
+  else
+    echo "$connector/dev-services/compose.yml"
+  fi
+}
 
 project_name() {
   sed -nE "s/^name:[[:space:]]*[\"']?([a-z0-9][a-z0-9_-]*)[\"']?[[:space:]]*(#.*)?\$/\1/p" "$(compose_file "$1")"
@@ -39,8 +51,11 @@ site_compose() {
 
 # <connector> <main file of the clone that the site mounts>
 check_site() {
-  [ -f "$(compose_file "$1")" ] ||
-    fail "$1 has no dev-services/compose.yml in extensions/cinatra-ai. Is its pinned commit older than the file?"
+  local file
+  file="$(compose_file "$1")"
+  [ -e "$file" ] || [ -L "$file" ] ||
+    fail "$1 has neither cinatra/dev/services/compose.yml nor dev-services/compose.yml in extensions/cinatra-ai. Is its pinned commit older than the file?"
+  [ -f "$file" ] || fail "The compose file of $1 is not a regular file."
   [ -n "$(project_name "$1")" ] || fail "The compose file of $1 has no top-level name."
   # Docker would create an empty folder in place of a missing clone.
   [ -f "$ROOT/$2" ] || fail "$2 is missing. It is cloned before the sites start."

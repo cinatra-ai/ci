@@ -11,6 +11,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -72,8 +73,10 @@ test("wp-drupal-uat-run: an unknown sites-from is refused before anything else",
   }
 });
 
-const WP = "extensions/cinatra-ai/wordpress-mcp-connector/dev-services";
-const DRUPAL = "extensions/cinatra-ai/drupal-mcp-connector/dev-services";
+const WP = "extensions/cinatra-ai/wordpress-mcp-connector/cinatra/dev/services";
+const DRUPAL = "extensions/cinatra-ai/drupal-mcp-connector/cinatra/dev/services";
+/** The same path in a connector whose pinned commit is older than the move. */
+const older = (file) => file.replace("/cinatra/dev/services", "/dev-services");
 const FILES = {
   [`${WP}/compose.yml`]: "# WordPress\nname: wp-site\nservices: {}\n",
   [`${DRUPAL}/compose.yml`]: 'name: "drupal-site" # quoted\nservices: {}\n',
@@ -89,13 +92,17 @@ case "$*" in
 esac
 `;
 
-/** Run the script in a checkout with `files`; Docker fails for a call that contains `failOn`. */
-function start({ files = FILES, failOn = "no such call", modules = "node\ncinatra" } = {}) {
+/** Run the script in a checkout with `files` and `links`; Docker fails for a call that contains `failOn`. */
+function start({ files = FILES, links = {}, failOn = "no such call", modules = "node\ncinatra" } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "uat-sites-")));
   try {
     for (const [file, text] of Object.entries({ ...files, "bin/docker": DOCKER })) {
       mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
       writeFileSync(path.join(root, file), text);
+    }
+    for (const [link, target] of Object.entries(links)) {
+      mkdirSync(path.dirname(path.join(root, link)), { recursive: true });
+      symlinkSync(target, path.join(root, link));
     }
     chmodSync(path.join(root, "bin/docker"), 0o755);
     const calls = path.join(root, "calls");
@@ -156,6 +163,56 @@ test("start-connector-sites: nothing starts when a compose file, its name or a c
   assert.equal(status, 1);
   assert.match(out, /drupal-mcp-connector has no top-level name/);
   assert.deepEqual(calls, []);
+});
+
+const COMPOSE_FILES = [`${WP}/compose.yml`, `${DRUPAL}/compose.yml`];
+/** The compose files that the sites were started from. */
+const startedFrom = (calls) => calls.map(({ args }) => args.match(/ -f ROOT\/(\S+) up /)?.[1]).filter(Boolean);
+
+test("start-connector-sites: a connector with the old folder only starts from it", () => {
+  const files = Object.fromEntries(Object.entries(FILES).map(([file, text]) => [older(file), text]));
+  const { status, out, calls } = start({ files });
+  assert.equal(status, 0, out);
+  assert.deepEqual(startedFrom(calls), COMPOSE_FILES.map(older));
+  assert.equal(calls[1].cwd, `ROOT/${older(WP)}`);
+});
+
+test("start-connector-sites: with both folders the new one is taken", () => {
+  const files = { ...FILES };
+  for (const file of COMPOSE_FILES) files[older(file)] = "name: old-site\nservices: {}\n";
+  const { status, out, calls } = start({ files });
+  assert.equal(status, 0, out);
+  assert.deepEqual(startedFrom(calls), COMPOSE_FILES);
+  assert.ok(!calls.some(({ args }) => args.includes("old-site")));
+});
+
+test("start-connector-sites: a broken file in the new folder is refused, never replaced by the old one", () => {
+  for (const file of COMPOSE_FILES) {
+    const connector = file.split("/")[2];
+    const files = { ...FILES, [older(file)]: FILES[file] };
+    delete files[file];
+    for (const [broken, message] of [
+      [{ files: { ...files, [file]: "" } }, `The compose file of ${connector} has no top-level name.`],
+      [{ files: { ...files, [`${file}/a-folder`]: "" } }, `The compose file of ${connector} is not a regular file.`],
+      [{ files, links: { [file]: "nowhere.yml" } }, `The compose file of ${connector} is not a regular file.`],
+    ]) {
+      const { status, out, calls } = start(broken);
+      assert.equal(status, 1, out);
+      assert.ok(out.includes(message), out);
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
+test("start-connector-sites: with neither folder the refusal names both", () => {
+  for (const file of COMPOSE_FILES) {
+    const files = { ...FILES };
+    delete files[file];
+    const { status, out, calls } = start({ files });
+    assert.equal(status, 1);
+    assert.match(out, /has neither cinatra\/dev\/services\/compose\.yml nor dev-services\/compose\.yml/);
+    assert.deepEqual(calls, []);
+  }
 });
 
 test("start-connector-sites: a failed start fails the run and shows that site's containers and logs", () => {

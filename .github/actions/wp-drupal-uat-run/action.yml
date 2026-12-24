@@ -26,9 +26,10 @@ inputs:
     description: >-
       Whose compose files start the two test sites. `core` (the default): the
       `wordpress` and `drupal` profiles of the checkout's own compose file.
-      `connectors`: dev-services/compose.yml of wordpress-mcp-connector and of
-      drupal-mcp-connector, as cloned into extensions/ at their pinned commits.
-      A connector without that file fails the run; it never falls back to core.
+      `connectors`: cinatra/dev/services/compose.yml of wordpress-mcp-connector
+      and of drupal-mcp-connector, as cloned into extensions/ at their pinned
+      commits; dev-services/compose.yml when a pinned commit has only that.
+      A connector without either file fails the run; it never falls back to core.
     required: false
     default: core
   suite-config:
