@@ -77,18 +77,27 @@ const WP = "extensions/cinatra-ai/wordpress-mcp-connector/cinatra/dev/services";
 const DRUPAL = "extensions/cinatra-ai/drupal-mcp-connector/cinatra/dev/services";
 /** The same path in a connector whose pinned commit is older than the move. */
 const older = (file) => file.replace("/cinatra/dev/services", "/dev-services");
+/** The two compose files with these sources for the mount of the plugin and of the module. */
+const composeFiles = (plugin, module) => ({
+  [`${WP}/compose.yml`]: `# WordPress\nname: wp-site\nvolumes:\n  - ${plugin}:/plugins/cinatra\n`,
+  [`${DRUPAL}/compose.yml`]: `name: "drupal-site" # quoted\nvolumes:\n  - ${module}:/modules/cinatra\n`,
+});
 const FILES = {
-  [`${WP}/compose.yml`]: "# WordPress\nname: wp-site\nservices: {}\n",
-  [`${DRUPAL}/compose.yml`]: 'name: "drupal-site" # quoted\nservices: {}\n',
+  ...composeFiles("${WORDPRESS_DEV_PLUGIN_DIR:-./wordpress-plugin}", "${DRUPAL_DEV_MODULE_DIR:-./drupal-module}"),
   "dev/wordpress-plugin/cinatra.php": "",
   "dev/drupal-module/cinatra/cinatra.module": "",
 };
+const WRITTEN_OUT = { ...FILES, ...composeFiles("./wordpress-plugin", "./drupal-module") };
 
+// Like a real site, it has the plugin or module only when the folder that the
+// compose file mounts holds it.
 const DOCKER = `#!/usr/bin/env bash
 echo "$PWD|$*|$WORDPRESS_DEV_PLUGIN_DIR|$DRUPAL_DEV_MODULE_DIR" >> "$CALLS"
+mounts() { eval "source=$(sed -nE 's|^  - (.*):/.*|\\1|p' compose.yml)"; [ -f "$source/$1" ]; }
 case "$*" in
   *"$FAIL_ON"*) exit 1 ;;
-  *pm:list*) echo "$MODULES" ;;
+  *is-active*) mounts cinatra.php ;;
+  *pm:list*) if mounts cinatra.module; then echo "$MODULES"; fi ;;
 esac
 `;
 
@@ -146,8 +155,22 @@ test("start-connector-sites: core's services, then each site under its file's ow
       [`ROOT/${DRUPAL}`, `${drupal} exec -T drupal drush --root=/drupal/web pm:list --status=enabled --field=name`],
     ],
   );
-  assert.equal(calls[1].plugin, "ROOT/dev/wordpress-plugin");
-  assert.equal(calls[2].module, "ROOT/dev/drupal-module/cinatra");
+  assert.equal(calls[1].plugin, `ROOT/${WP}/wordpress-plugin`);
+  assert.equal(calls[2].module, `ROOT/${DRUPAL}/drupal-module`);
+});
+
+test("start-connector-sites: a mount that is written out holds the clone too, in the new and in the old folder", () => {
+  for (const place of [(file) => file, older]) {
+    const files = Object.fromEntries(Object.entries(WRITTEN_OUT).map(([file, text]) => [place(file), text]));
+    const { status, out } = start({ files });
+    assert.equal(status, 0, out);
+  }
+});
+
+test("start-connector-sites: a folder left over at the mount is replaced by the clone", () => {
+  const left = { [`${WP}/wordpress-plugin/cinatra.php/a-folder`]: "", [`${DRUPAL}/drupal-module/cinatra.module/a-folder`]: "" };
+  const { status, out } = start({ files: { ...WRITTEN_OUT, ...left } });
+  assert.equal(status, 0, out);
 });
 
 test("start-connector-sites: nothing starts when a compose file, its name or a clone is missing", () => {

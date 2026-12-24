@@ -61,6 +61,15 @@ check_site() {
   [ -f "$ROOT/$2" ] || fail "$2 is missing. It is cloned before the sites start."
 }
 
+# <connector> <clone> <folder>: copies the clone into the folder beside the compose
+# file that the site mounts. The clone stays: the connectors look for it there.
+place_clone() {
+  PLACED="$(dirname "$(compose_file "$1")")/$3"
+  rm -rf "$PLACED"
+  mkdir "$PLACED"
+  cp -a "$ROOT/$2/." "$PLACED"
+}
+
 # <connector> <what went wrong>
 give_up() {
   site_compose "$1" ps -a || true
@@ -78,11 +87,16 @@ start_site() {
 check_site wordpress-mcp-connector dev/wordpress-plugin/cinatra.php
 check_site drupal-mcp-connector dev/drupal-module/cinatra/cinatra.module
 
+# A connector's file mounts this folder by its written-out path, or by the variable
+# at an older pinned commit.
+place_clone wordpress-mcp-connector dev/wordpress-plugin wordpress-plugin
+export WORDPRESS_DEV_PLUGIN_DIR="$PLACED"
+place_clone drupal-mcp-connector dev/drupal-module/cinatra drupal-module
+export DRUPAL_DEV_MODULE_DIR="$PLACED"
+
 # The agent runtime has a profile of its own beside the two site profiles.
 docker compose --profile wayflow up -d
 
-export WORDPRESS_DEV_PLUGIN_DIR="$ROOT/dev/wordpress-plugin"
-export DRUPAL_DEV_MODULE_DIR="$ROOT/dev/drupal-module/cinatra"
 start_site wordpress-mcp-connector
 start_site drupal-mcp-connector
 
