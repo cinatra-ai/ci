@@ -24,31 +24,6 @@ fail() {
   exit 1
 }
 
-# <connector>: the file in the new folder when anything stands there, also a broken
-# one or a dangling link, so check_site refuses it; else the one in the old folder.
-compose_file() {
-  local connector="$ROOT/extensions/cinatra-ai/$1"
-  local file="$connector/cinatra/dev/services/compose.yml"
-  if [ -e "$file" ] || [ -L "$file" ]; then
-    echo "$file"
-  else
-    echo "$connector/dev-services/compose.yml"
-  fi
-}
-
-project_name() {
-  sed -nE "s/^name:[[:space:]]*[\"']?([a-z0-9][a-z0-9_-]*)[\"']?[[:space:]]*(#.*)?\$/\1/p" "$(compose_file "$1")"
-}
-
-# <connector> <arguments of docker compose...>
-site_compose() {
-  local file project
-  file="$(compose_file "$1")"
-  project="$(project_name "$1")"
-  shift
-  (cd "$(dirname "$file")" && docker compose -p "$project" -f "$file" "$@")
-}
-
 # <folder>: refuses a folder of the checkout that is reached through a link.
 # place_clone deletes and copies, and a link could lead it to a folder of
 # someone else, or to the clone itself.
@@ -57,66 +32,84 @@ own_folder() {
     fail "${1#"$ROOT"/} is reached through a link. The sites start only from folders that lie in the checkout itself."
 }
 
-# <connector> <main file of the clone that the site mounts>
+# <connector> <folder of its clone> <main file of the clone>: finds and checks what
+# the site is started from, and sets FILE and PROJECT. It is called for both sites
+# before the first write; nothing looks for a path again after that, because a copy
+# could change what a path leads to.
+#
+# The file is the one in the new folder when anything stands there, also a broken
+# one or a dangling link, which is refused; else the one in the old folder.
 check_site() {
-  local file
-  file="$(compose_file "$1")"
-  [ -e "$file" ] || [ -L "$file" ] ||
+  local connector="$ROOT/extensions/cinatra-ai/$1"
+  FILE="$connector/cinatra/dev/services/compose.yml"
+  [ -e "$FILE" ] || [ -L "$FILE" ] || FILE="$connector/dev-services/compose.yml"
+  [ -e "$FILE" ] || [ -L "$FILE" ] ||
     fail "$1 has neither cinatra/dev/services/compose.yml nor dev-services/compose.yml in extensions/cinatra-ai. Is its pinned commit older than the file?"
-  [ -f "$file" ] || fail "The compose file of $1 is not a regular file."
-  [ -n "$(project_name "$1")" ] || fail "The compose file of $1 has no top-level name."
+  if [ -L "$FILE" ] || [ ! -f "$FILE" ]; then
+    fail "The compose file of $1 is not a regular file."
+  fi
+  PROJECT="$(sed -nE "s/^name:[[:space:]]*[\"']?([a-z0-9][a-z0-9_-]*)[\"']?[[:space:]]*(#.*)?\$/\1/p" "$FILE")"
+  [ -n "$PROJECT" ] || fail "The compose file of $1 has no top-level name."
   # Docker would create an empty folder in place of a missing clone.
-  [ -f "$ROOT/$2" ] || fail "$2 is missing. It is cloned before the sites start."
-  own_folder "$(dirname "$file")"
-  own_folder "$(dirname "$ROOT/$2")"
+  [ -f "$ROOT/$2/$3" ] || fail "$2/$3 is missing. It is cloned before the sites start."
+  own_folder "$(dirname "$FILE")"
+  own_folder "$ROOT/$2"
 }
 
-# <connector> <clone> <folder>: copies the clone into the folder beside the compose
-# file that the site mounts. The clone stays: the connectors look for it there.
-# check_site has refused both folders if a link leads to them; a link at the
-# mounted folder itself is removed, not followed.
+# <folder of the clone> <mounted folder>: copies the clone into the folder beside the
+# compose file that the site mounts. The clone stays: the connectors look for it
+# there. A link at the mounted folder itself is removed, not followed.
 place_clone() {
-  PLACED="$(dirname "$(compose_file "$1")")/${3:?}"
-  rm -rf "$PLACED"
-  mkdir "$PLACED"
-  cp -a "$ROOT/$2/." "$PLACED"
+  rm -rf "${2:?}"
+  mkdir "$2"
+  cp -a "$ROOT/$1/." "$2"
 }
 
-# <connector> <what went wrong>
+# In the functions below <site> is three arguments: <connector> <compose file> <project>.
+
+# <site> <arguments of docker compose...>
+site_compose() {
+  (cd "$(dirname "$2")" && docker compose -p "$3" -f "$2" "${@:4}")
+}
+
+# <site> <what went wrong>
 give_up() {
-  site_compose "$1" ps -a || true
-  site_compose "$1" logs --no-color --tail=100 || true
-  fail "The site of $1 $2."
+  site_compose "${@:1:3}" ps -a || true
+  site_compose "${@:1:3}" logs --no-color --tail=100 || true
+  fail "The site of $1 $4."
 }
 
-# <connector>
+# <site>
 start_site() {
-  echo "Starting the site of $1 (compose project $(project_name "$1"))"
-  site_compose "$1" up -d --wait --wait-timeout "$WAIT_SECONDS" ||
-    give_up "$1" "did not start or did not become healthy"
+  echo "Starting the site of $1 (compose project $3)"
+  site_compose "$@" up -d --wait --wait-timeout "$WAIT_SECONDS" ||
+    give_up "$@" "did not start or did not become healthy"
 }
 
-check_site wordpress-mcp-connector dev/wordpress-plugin/cinatra.php
-check_site drupal-mcp-connector dev/drupal-module/cinatra/cinatra.module
-
+check_site wordpress-mcp-connector dev/wordpress-plugin cinatra.php
+WORDPRESS=(wordpress-mcp-connector "$FILE" "$PROJECT")
 # A connector's file mounts this folder by its written-out path, or by the variable
 # at an older pinned commit.
-place_clone wordpress-mcp-connector dev/wordpress-plugin wordpress-plugin
-export WORDPRESS_DEV_PLUGIN_DIR="$PLACED"
-place_clone drupal-mcp-connector dev/drupal-module/cinatra drupal-module
-export DRUPAL_DEV_MODULE_DIR="$PLACED"
+WORDPRESS_DEV_PLUGIN_DIR="$(dirname "$FILE")/wordpress-plugin"
+check_site drupal-mcp-connector dev/drupal-module/cinatra cinatra.module
+DRUPAL=(drupal-mcp-connector "$FILE" "$PROJECT")
+DRUPAL_DEV_MODULE_DIR="$(dirname "$FILE")/drupal-module"
+export WORDPRESS_DEV_PLUGIN_DIR DRUPAL_DEV_MODULE_DIR
+
+place_clone dev/wordpress-plugin "$WORDPRESS_DEV_PLUGIN_DIR"
+place_clone dev/drupal-module/cinatra "$DRUPAL_DEV_MODULE_DIR"
 
 # The agent runtime has a profile of its own beside the two site profiles.
 docker compose --profile wayflow up -d
 
-start_site wordpress-mcp-connector
-start_site drupal-mcp-connector
+start_site "${WORDPRESS[@]}"
+start_site "${DRUPAL[@]}"
 
 # A site is also healthy without the plugin or module; the suite needs both.
-site_compose wordpress-mcp-connector exec -T wordpress wp plugin is-active cinatra --allow-root ||
-  give_up wordpress-mcp-connector "runs without the cinatra plugin"
-modules="$(site_compose drupal-mcp-connector exec -T drupal \
+site_compose "${WORDPRESS[@]}" exec -T wordpress wp plugin is-active cinatra --allow-root ||
+  give_up "${WORDPRESS[@]}" "runs without the cinatra plugin"
+modules="$(site_compose "${DRUPAL[@]}" exec -T drupal \
   drush --root=/drupal/web pm:list --status=enabled --field=name)" || modules=""
-grep -qx cinatra <<<"$modules" || give_up drupal-mcp-connector "runs without the cinatra module"
+grep -qx cinatra <<<"$modules" || give_up "${DRUPAL[@]}" "runs without the cinatra module"
 
 echo "WordPress + Drupal ready (plugin/module active)"

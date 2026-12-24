@@ -81,10 +81,11 @@ const DRUPAL = "extensions/cinatra-ai/drupal-mcp-connector/cinatra/dev/services"
 const UP = "../../../../../../";
 /** The same path in a connector whose pinned commit is older than the move. */
 const older = (file) => file.replace("/cinatra/dev/services", "/dev-services");
+const service = (mount) => `services:\n  site:\n    image: "example:1"\n    volumes:\n      - "${mount}"\n`;
 /** The two compose files with these sources for the mount of the plugin and of the module. */
 const composeFiles = (plugin, module) => ({
-  [`${WP}/compose.yml`]: `# WordPress\nname: wp-site\nvolumes:\n  - ${plugin}:/plugins/cinatra\n`,
-  [`${DRUPAL}/compose.yml`]: `name: "drupal-site" # quoted\nvolumes:\n  - ${module}:/modules/cinatra\n`,
+  [`${WP}/compose.yml`]: `# WordPress\nname: wp-site\n${service(`${plugin}:/plugins/cinatra`)}`,
+  [`${DRUPAL}/compose.yml`]: `name: "drupal-site" # quoted\n${service(`${module}:/modules/cinatra`)}`,
 });
 const FILES = {
   ...composeFiles("${WORDPRESS_DEV_PLUGIN_DIR:-./wordpress-plugin}", "${DRUPAL_DEV_MODULE_DIR:-./drupal-module}"),
@@ -97,7 +98,7 @@ const WRITTEN_OUT = { ...FILES, ...composeFiles("./wordpress-plugin", "./drupal-
 // compose file mounts holds it.
 const DOCKER = `#!/usr/bin/env bash
 echo "$PWD|$*|$WORDPRESS_DEV_PLUGIN_DIR|$DRUPAL_DEV_MODULE_DIR" >> "$CALLS"
-mounts() { eval "source=$(sed -nE 's|^  - (.*):/.*|\\1|p' compose.yml)"; [ -f "$source/$1" ]; }
+mounts() { eval "source=$(sed -nE 's|^ +- "(.*):/.*|\\1|p' compose.yml)"; [ -f "$source/$1" ]; }
 case "$*" in
   *"$FAIL_ON"*) exit 1 ;;
   *is-active*) mounts cinatra.php ;;
@@ -248,6 +249,29 @@ test("start-connector-sites: a site folder reached through a link is refused, an
   }
 });
 
+test("start-connector-sites: a folder that appears with the first copy is never taken for the second site", () => {
+  // Drupal's new folder leads into the WordPress mount, where nothing stands yet, so
+  // the old folder is taken. The plugin then brings a link to a folder elsewhere there.
+  const files = {
+    ...Object.fromEntries(
+      Object.entries(WRITTEN_OUT).map(([file, text]) => [file.startsWith(DRUPAL) ? older(file) : file, text]),
+    ),
+    "elsewhere/compose.yml": WRITTEN_OUT[`${DRUPAL}/compose.yml`],
+    "elsewhere/drupal-module/sentinel": "keep",
+  };
+  const { status, out, calls } = start({
+    files,
+    links: { [DRUPAL]: `../../../../../${WP}/wordpress-plugin/later`, "dev/wordpress-plugin/later": `${UP}../elsewhere` },
+    after: (root) => {
+      assert.ok(existsSync(path.join(root, DRUPAL, "compose.yml")), "the new folder has a compose file now");
+      assert.deepEqual(readdirSync(path.join(root, "elsewhere/drupal-module")), ["sentinel"]);
+    },
+  });
+  assert.equal(status, 0, out);
+  assert.deepEqual(startedFrom(calls), [`${WP}/compose.yml`, older(`${DRUPAL}/compose.yml`)]);
+  assert.ok(calls.slice(1).every(({ cwd }) => [`ROOT/${WP}`, `ROOT/${older(DRUPAL)}`].includes(cwd)));
+});
+
 test("start-connector-sites: a clone that lies behind a link is refused, so the copy never deletes it", () => {
   const files = { ...WRITTEN_OUT, [`${WP}/wordpress-plugin/cinatra.php`]: "the plugin" };
   delete files["dev/wordpress-plugin/cinatra.php"];
@@ -305,6 +329,10 @@ test("start-connector-sites: a broken file in the new folder is refused, never r
     for (const [broken, message] of [
       [{ files: { ...files, [file]: "" } }, `The compose file of ${connector} has no top-level name.`],
       [{ files: { ...files, [`${file}/a-folder`]: "" } }, `The compose file of ${connector} is not a regular file.`],
+      [
+        { files: { ...files, "elsewhere.yml": FILES[file] }, links: { [file]: `${UP}elsewhere.yml` } },
+        `The compose file of ${connector} is not a regular file.`,
+      ],
       [{ files, links: { [file]: "nowhere.yml" } }, `The compose file of ${connector} is not a regular file.`],
     ]) {
       const { status, out, calls } = start(broken);
