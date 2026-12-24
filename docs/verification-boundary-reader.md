@@ -41,16 +41,42 @@ must still be evaluated independently.
 ## Queue identity from attribution
 
 The existing attribution command in `--arm merge-group --mode enforce --format
-json` includes `queueBinding` only after all findings are clear and the actual
-API/Git context binds one PR, its current initial/final identity, ordered group
-parents and computed merge tree. The projection has schema
+json` includes `queueBinding` only when no finding blocks it (every finding left is
+a `warning` or a `notice`) and the actual API/Git context binds one PR, its
+current initial/final identity, ordered group parents and computed merge tree.
+The projection has schema
 `cinatra.queue-binding/v1`, `repository`, `repositoryId`, `pullRequest`, `headSha`,
 `headRepositoryId`, `baseRef`, `baseSha`, `groupHeadSha`, `parents`, `groupTree` and
-`authority` (`review` or `delegated-v1`). The base SHA is the actual group parent;
+`authority` (`review`, `delegated-v1` or `gate-suite`). The base SHA is
+the actual group parent;
 GitHub's potentially lagging PR `base.sha` does not replace it. The ordinary
 qualified-review path still permits a fork head and records its repository ID.
 Delegation continues to require the existing v1 receipt's same-repository head,
-frozen base and tree. Invalid declared delegation cannot fall back to a review.
+frozen base and tree. Invalid declared delegation cannot fall back to a review
+or to a Gate-suite.
+
+Warnings and notices stay in `findings` and are counted in `findingCount`, so a
+report with a binding can have a `findingCount` above zero. A consumer must judge
+the severities, not the count.
+
+### The `gate-suite` authority
+
+A pull request that needs no human approval carries a machine record in its
+body: `Gate-suite` and `Accountable`, no `Reviewed-by`. The queue admits it with
+the authority `gate-suite` only when all of these hold:
+
+- the approvals were read, and no qualified approval counts at the enqueued head
+  (a standing approval keeps the authority `review`; an approval, its time or the
+  reviewer's permission that cannot be read is not an absent approval);
+- the body has no line that starts with `Reviewed-by:`, and its record parses
+  without an error;
+- no delegation is requested;
+- the changed files were measured, there is at least one, and the high-risk
+  classification reads the change as not high-risk without an error;
+- the declared Gate-suite verifies at the enqueued head. This is the same verdict
+  the pre-merge analysis computes for the record; there is no second verifier.
+
+Anything else is a `queue-approved-head` error that names the condition.
 
 A queue with the SQUASH merge method builds the group head as one commit on
 the base, so `parents` is then `[baseSha]` alone. The engine reads the pull
@@ -72,6 +98,15 @@ base, and the group's own change (group base to group head) has the same
 change fingerprint as the receipt's change (receipt base to merge tree). The
 emitted binding then names the group's base, not the receipt's. Anything else
 fails closed.
+
+For a pull request with several commits the SQUASH queue writes the pull request
+body, then a line of nine dashes, then `Co-authored-by:` lines. The queue arm (for
+the squash-shaped group head only) and the post-merge arm (for the landed commit,
+which is that same commit) read the record above those dashes. They do so only in
+that exact form: the record paragraph, one empty line, the dashes, one empty line,
+and only `Co-authored-by:` lines to the end. Every line of the record is judged as
+in any other message. Every other form reads as it did, and the pre-merge arm does
+not read past the dashes.
 
 After the queue lands the group head, the post-merge arm accepts the landed
 commit as the reviewed change when it is exactly a merge-group head: this

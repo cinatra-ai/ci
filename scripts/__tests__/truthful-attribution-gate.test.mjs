@@ -5296,6 +5296,70 @@ process.stdout.write(JSON.stringify(args.includes('--slurp')?[value]:value,
   // Declaring bad delegated authority cannot use this otherwise valid review.
   f.pr.body += "\nMerge authorization: invalid";
   r = queue(); assert.notEqual(r.status, 0); assert.equal(JSON.parse(r.stdout).queueBinding, null);
+  // The MACHINE arm: no approval, a Gate-suite record in the body, and a change
+  // this fixture's high-risk list does not hold. The suite's audit is 40 days old,
+  // so the verdict carries a warning; the binding is issued beside it.
+  api[reviewEndpoint] = [];
+  const machineDefaults = path.join(directory, "..", path.basename(directory) + "-defaults.json"), machineSuite = path.join(directory, "..", path.basename(directory) + "-machine-suite.json");
+  t.after(() => { for (const file of [machineDefaults, machineSuite]) fs.rmSync(file, { force: true }); });
+  fs.writeFileSync(machineDefaults, JSON.stringify({ highRiskGlobs: ["**/auth/**"] }));
+  const machineSuiteOf = (days) => fs.writeFileSync(machineSuite, JSON.stringify({ suiteId: "fixture", version: "2026.12", accountable: { name: "A Person", email: "a@example.invalid", github: "a-person" },
+    requiredContexts: JSON.parse(fs.readFileSync(suitePath, "utf8")).requiredContexts, lastAuditedAt: new Date(now - days * 86400000).toISOString().slice(0, 10), auditEvidence: "https://example.invalid/audit" }));
+  machineSuiteOf(40);
+  const machineRecord = "Gate-suite: fixture@2026.12\nAccountable: A Person <a@example.invalid> (@a-person)\nAssisted-by: Claude Code (claude-opus-5-6)";
+  // the message GitHub's queue writes for a pull request with several commits
+  const machineMessage = `change workflow (#7)\n\n${machineRecord}\n\n---------\n\nCo-authored-by: groganz-bot[bot] <293224031+groganz-bot[bot]@users.noreply.github.com>`;
+  const asBot = (tree, parent) => {
+    const r = spawnSync("git", ["commit-tree", tree, "-p", parent, "-m", machineMessage], { cwd: directory, encoding: "utf8",
+      env: { ...process.env, GIT_AUTHOR_NAME: "groganz-bot[bot]", GIT_AUTHOR_EMAIL: "293224031+groganz-bot[bot]@users.noreply.github.com" } });
+    assert.equal(r.status, 0, r.stderr); return r.stdout.trim();
+  };
+  const machineGroup = asBot(inLineTree, ahead);
+  api[oldRoot + "/commits/" + machineGroup + "/pulls"] = [];
+  f.pr.body = `What changes.\n\n${machineRecord}`;
+  const machineArgs = ["--gate-suite", machineSuite, "--high-risk-defaults", machineDefaults];
+  const machineQueue = (...more) => {
+    env.GITHUB_REF = `refs/heads/gh-readonly-queue/main/pr-7-${ahead}`; git("checkout", "--detach", machineGroup);
+    try { return run("--arm", "merge-group", "--merge-group-head", machineGroup, "--merge-group-base", ahead, ...machineArgs, ...more); }
+    finally { delete env.GITHUB_REF; }
+  };
+  gateOk(); enqueue();
+  const machinePass = `::notice::truthful-attribution-gate QUEUE-PASS v1 repository=${repo} pr=7 head=${head} group=${machineGroup} base=${ahead}`;
+  r = machineQueue(); assert.equal(r.status, 0, r.stdout + r.stderr);
+  const machineReport = JSON.parse(r.stdout);
+  assert.deepEqual(machineReport.queueBinding, { ...squashBinding, baseSha: ahead, groupHeadSha: machineGroup, parents: [ahead], groupTree: inLineTree, authority: "gate-suite" });
+  assert.deepEqual([machineReport.findingCount, machineReport.findings.map((x) => [x.code, x.severity])], [1, [["gate-suite-audit-stale", "warning"]]], "the warning stays in the report");
+  assert.ok(r.stderr.split("\n").includes(machinePass), r.stderr);
+  const machineBody = f.pr.body;
+  for (const [name, arrange, more, code] of [
+    ["an audit past its limit is an error", () => machineSuiteOf(80), [], /gate-suite-fabricated/],
+    ["the change is high-risk", () => {}, ["--high-risk-defaults", path.join(import.meta.dirname, "..", "..", "config", "high-risk-defaults.json")], /high-risk-without-maintainer/],
+    ["the required run failed at the enqueued head", () => { clearRuns(); api[runsEndpoint] = { total_count: 1, check_runs: [gateRun("failure")] }; }, [], /gate-suite-fabricated/],
+    ["a Reviewed-by outside the record", () => { f.pr.body = `Reviewed-by: someone\n\n${machineBody}`; }, [], /declares a Reviewed-by/],
+    ["a second Gate-suite line", () => { f.pr.body = machineBody.replace("Gate-suite:", "Gate-suite: fixture@2026.11\nGate-suite:"); }, [], /record is malformed/],
+    ["a delegation that does not verify", () => { f.pr.body = `Merge authorization: invalid\n\n${machineBody}`; }, [], /merge-authorization-unverifiable/],
+    ["an approver whose permission cannot be read", () => { api[reviewEndpoint] = [{ id: 7100002, state: "APPROVED", user: { login: "unread-reviewer" }, commit_id: head, submitted_at: stamp(now - 1000) }]; }, [], /not read as absent/],
+    ["no Gate-suite record", () => { f.pr.body = "What changes."; }, [], /queue-approved-head/],
+  ]) {
+    arrange(); r = machineQueue(...more);
+    assert.notEqual(r.status, 0, name + ": " + r.stdout + r.stderr); assert.match(r.stdout, code, name);
+    assert.equal(JSON.parse(r.stdout).queueBinding, null, name); assert.doesNotMatch(r.stderr, /QUEUE-PASS/, name);
+    machineSuiteOf(40); gateOk(); f.pr.body = machineBody; api[reviewEndpoint] = [];
+  }
+  r = machineQueue("--mode", "warn"); assert.equal(r.status, 0); assert.equal(JSON.parse(r.stdout).queueBinding, null); assert.doesNotMatch(r.stderr, /QUEUE-PASS/);
+  // ...and that same commit, landed, is read by the post-merge arm the same way.
+  const openPr = structuredClone(f.pr), landedRow = commit(machineGroup), machineRuns = oldRoot + "/commits/" + machineGroup + "/check-runs?filter=all";
+  Object.assign(f.pr, { state: "closed", merged: true, merge_commit_sha: machineGroup, merged_at: stamp(now - 5000) });
+  api[oldRoot + "/commits/" + machineGroup + "/pulls"] = [f.pr]; api[oldRoot + "/commits/" + machineGroup] = landedRow;
+  api[oldRoot + "/git/commits/" + machineGroup] = { sha: machineGroup, tree: landedRow.commit.tree, parents: landedRow.parents };
+  api[machineRuns] = { total_count: 0, check_runs: [] };
+  r = run("--arm", "post-merge", "--commit", machineGroup, ...machineArgs);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).findings.filter((x) => x.severity !== "notice").map((x) => x.code), ["gate-suite-audit-stale"], r.stdout);
+  for (const key of Object.keys(openPr)) f.pr[key] = openPr[key];
+  if (!("merge_commit_sha" in openPr)) delete f.pr.merge_commit_sha;
+  clearRuns(); api[runsEndpoint] = { total_count: 0, check_runs: [] }; api[timelineEndpoint] = [];
+  git("checkout", "--detach", group);
   f.pr.body = queueBody; api[reviewEndpoint] = [];
   const ref = authorizationPointer(f.pr.body);
   git("switch", "main"); git("merge", "--squash", "feature/work");
@@ -7432,4 +7496,197 @@ test("QUEUE LANDING: an annotation line flattens every line break, so no message
     assert.equal(/[\r\n]/.test(line.slice(0, -1)), false, JSON.stringify(line));
     assert.equal(line.startsWith("::warning::refused "), true, line);
   }
+});
+
+// =========================================================================
+// QUEUE MACHINE ARM (ci#124): the third queue authority, `gate-suite`; a
+// warning that leaves the binding standing; the platform's own squash message.
+// =========================================================================
+
+const QM_SUITE_LINES = ["Gate-suite: cinatra-core@2026.06", "Accountable: Sandro Groganz <sandro@cinatra.ai> (@groganz)"];
+const QM_GREEN = [
+  { name: "source-leak-gate / source-leak-gate", status: "completed", conclusion: "success", completed_at: "2026-06-12T10:00:00Z" },
+  { name: "ci / build-test", status: "completed", conclusion: "success", completed_at: "2026-06-12T10:00:00Z" },
+];
+const QM_REVIEW = { id: 7000124, user: { login: "groganz" }, state: "APPROVED", commit_id: Q_HEAD, submitted_at: "2026-09-09T10:00:00Z" };
+const qmApproval = (over = {}) => verifyQueuedApprovedHead({ headAtEnqueue: Q_HEAD, reviews: [], prAuthorLogin: "cinatra-agent-bot",
+  permissionByLogin: { groganz: "admin" }, approvalAt: () => ({ ok: true, unreadable: false }), ...over });
+// A machine-arm pull request as main() hands it over: no approval, a Gate-suite
+// record in the body, a measured change that is not high-risk.
+function qmCtx(over = {}) {
+  return qBaseCtx({
+    membership: resolveQueuedPr({ groupHeadSha: Q_GROUP, parents: [Q_BASE, Q_HEAD], queuePulls: [{ number: 42, head: { sha: Q_HEAD } }] }),
+    approvedHeadCheck: qmApproval(), reviews: [], approverLogins: [], reviewedHeadSha: Q_HEAD, changedSetMeasured: true,
+    declaredGateArm: gateParsed(), declaredRecord: { errors: [], reviewedBy: false }, suiteFile: SUITE_FILE, checkRuns: QM_GREEN,
+    ...over,
+  });
+}
+const qmErrors = (r) => r.findings.filter((f) => f.severity === "error").map((f) => f.code);
+
+test("QUEUE MACHINE ARM: a Gate-suite record that verifies at the enqueued head admits a change that is not high-risk", () => {
+  const r = analyzeMergeGroup(qmCtx());
+  assert.deepEqual(r.findings, [], JSON.stringify(r.findings));
+  assert.deepEqual(r.authority, { name: "gate-suite", ok: true, reason: null });
+});
+
+test("QUEUE MACHINE ARM: every condition that does not hold fails closed, each by its own reason", () => {
+  assert.equal(analyzeMergeGroup(qmCtx()).authority?.ok, true, "the unchanged context is admitted, so each case below fails by its own change");
+  const red = QM_GREEN.map((c, i) => i === 1 ? { ...c, conclusion: "failure" } : c);
+  for (const [name, over, why, also] of [
+    ["the pull request was not read", { apiBound: false }, /could not be read/, "gate-suite-unverifiable"],
+    ["no approval reading", { approvedHeadCheck: undefined }, /not read as absent/],
+    ["the approvals could not be read", { approvedHeadCheck: qmApproval({ reviews: null }) }, /not read as absent/],
+    ["a Reviewed-by nobody cast", { declaredReviewedBy: parseTrailers(`Assisted-by: none\n${Q_REVIEWED_LINE}`).reviewed }, /declares a Reviewed-by/, "reviewed-by-fabricated"],
+    ["a Reviewed-by line outside the record or malformed", { declaredRecord: { errors: [], reviewedBy: true } }, /declares a Reviewed-by/],
+    ["the declared record was not read", { declaredRecord: undefined }, /record was not read/],
+    ["the declared record's errors were not read", { declaredRecord: { reviewedBy: false } }, /record was not read/],
+    ["a malformed record", { declaredRecord: { errors: ["duplicate Gate-suite trailer"], reviewedBy: false } }, /malformed \(duplicate Gate-suite/],
+    ["the changed set was not measured", { changedSetMeasured: undefined }, /could not be measured/],
+    ["an empty changed set", { changedFiles: [] }, /set is empty/],
+    ["an unread changed set", { changedFiles: null }, /set is empty/],
+    ["a high-risk change", { changedFiles: ["src/x.ts", ".github/workflows/x.yml"] }, /high-risk/, "high-risk-without-maintainer"],
+    ["an unreadable high-risk list", { defaults: { ok: false, reason: "x" } }, /high-risk/, "high-risk-config"],
+    ["a required check failed at the enqueued head", { checkRuns: red }, /does not verify at the enqueued head/, "gate-suite-fabricated"],
+    ["no check-runs", { checkRuns: null }, /does not verify at the enqueued head/, "gate-suite-unverifiable"],
+    ["another suite version", { declaredGateArm: gateParsed("cinatra-core", "2026.05") }, /does not verify at the enqueued head/, "gate-suite-fabricated"],
+    ["the verdict is about another head", { reviewedHeadSha: Q_OLD }, /does not verify at the enqueued head/],
+  ]) {
+    const r = analyzeMergeGroup(qmCtx(over));
+    assert.equal(r.authority.ok, false, name);
+    const f = r.findings.find((x) => x.code === "queue-approved-head");
+    assert.ok(f && f.severity === "error", `${name}: ${JSON.stringify(r.findings)}`);
+    assert.match(f.message, why, name);
+    if (also) assert.ok(qmErrors(r).includes(also), `${name}: ${JSON.stringify(r.findings)}`);
+  }
+  // without a declared Gate-suite the finding reads as before
+  const none = analyzeMergeGroup(qmCtx({ declaredGateArm: undefined }));
+  assert.match(none.findings.find((x) => x.code === "queue-approved-head").message, /no live, qualified approval stands on the queued pull request \(enqueued head 22222222\)$/);
+});
+
+test("QUEUE MACHINE ARM: the Gate-suite verdict is the pre-merge arm's own, computed once", () => {
+  let calls = 0;
+  const verifyGateArm = (parsed, o) => { calls++; assert.equal(o.reviewedHeadSha, Q_HEAD); return { ok: true, reasons: [], warnings: [], notes: [] }; };
+  assert.equal(analyzeMergeGroup(qmCtx({ verifyGateArm, checkRuns: [] })).authority?.ok, true);
+  assert.equal(calls, 1);
+});
+
+test("QUEUE MACHINE ARM: a standing approval stays the authority, and a failed delegation falls back to nothing", () => {
+  const review = analyzeMergeGroup(qmCtx({ approvedHeadCheck: qmApproval({ reviews: [QM_REVIEW] }), reviews: [QM_REVIEW], approverLogins: ["groganz"] }));
+  assert.deepEqual([review.authority?.name, review.authority?.ok, review.findings.length], ["review", true, 0]);
+  for (const over of [{ delegationRequested: true }, { declaredAuthorization: {} }]) {
+    const r = analyzeMergeGroup(qmCtx({ ...over, delegation: { ok: false, reasons: ["untrusted"] } }));
+    assert.deepEqual([r.authority?.name, r.authority?.ok], ["delegated-v1", false]);
+    assert.ok(qmErrors(r).includes("queue-approved-head") && qmErrors(r).includes("merge-authorization-unverifiable"), JSON.stringify(r.findings));
+  }
+});
+
+test("QUEUE MACHINE ARM: an approval is absent only when it was read and does not count at the enqueued head", () => {
+  assert.equal(qmApproval().absent, true, "no review at all");
+  const own = { ...QM_REVIEW, user: { login: "cinatra-agent-bot" } };
+  const notCounting = () => ({ ok: false, unreadable: false, reason: "given at an older head" });
+  for (const [name, absent, over] of [
+    ["an approval that counts", false, { reviews: [QM_REVIEW] }],
+    ["an approval that does not count at this head", true, { reviews: [QM_REVIEW], approvalAt: notCounting }],
+    ["an approval whose standing at this head cannot be read", false, { reviews: [QM_REVIEW], approvalAt: () => ({ ok: false, unreadable: true, reason: "x" }) }],
+    ["an approval reading that answers nothing", false, { reviews: [QM_REVIEW], approvalAt: () => null }],
+    ["the author's own approval", true, { reviews: [own] }],
+    ["an approval without standing", true, { reviews: [QM_REVIEW], permissionByLogin: { groganz: "read" } }],
+    ["an approver whose permission could not be read", false, { reviews: [QM_REVIEW], permissionByLogin: {} }],
+    ["an approval without a time", false, { reviews: [{ ...QM_REVIEW, submitted_at: null }] }],
+    ["one of two approvers' permission could not be read", false, { reviews: [QM_REVIEW, { ...QM_REVIEW, id: 7000125, user: { login: "other" } }], approvalAt: notCounting }],
+    ["malformed reviews", false, { reviews: [{ state: 1 }] }],
+    ["unreadable reviews", false, { reviews: null }],
+    ["an unknown head", false, { headAtEnqueue: null }],
+    ["no reader of an approval's standing", false, { approvalAt: null }],
+  ]) assert.equal(Boolean(qmApproval(over).absent), absent, name);
+});
+
+test("QUEUE BINDING: a warning or a notice leaves the binding standing, an error or an unknown severity blocks it", () => {
+  assert.equal(typeof gateExports.blocksQueueBinding, "function", "the gate exports no blocksQueueBinding");
+  for (const [severity, blocks] of [["warning", false], ["notice", false], ["error", true], ["Warning", true], ["", true], [undefined, true]]) {
+    assert.equal(gateExports.blocksQueueBinding({ severity }), blocks, String(severity));
+  }
+  assert.equal(gateExports.blocksQueueBinding(null), true);
+});
+
+// The message GitHub's queue wrote for a pull request with three commits
+// (cinatra#6789, group commit e5deafe1): the body, nine dashes, its co-authors.
+const SQ_COAUTHOR = "Co-authored-by: groganz-bot[bot] <293224031+groganz-bot[bot]@users.noreply.github.com>";
+const SQ_RECORD = [...QM_SUITE_LINES, "Assisted-by: Claude Code (claude-opus-5-6)", "Assisted-by: Codex (gpt-6.3-astra)"].join("\n");
+const SQ_TOP = "fix(security): a change with several commits (#42)\n\nRefs #41\n\n";
+const SQ_MESSAGE = `${SQ_TOP}${SQ_RECORD}\n\n---------\n\n${SQ_COAUTHOR}`;
+const SQ_REFUSED = {
+  "text after the co-authors": `${SQ_MESSAGE}\n\nmore text`,
+  "text between the dashes and the co-authors": `${SQ_TOP}${SQ_RECORD}\n\n---------\n\nmore text\n\n${SQ_COAUTHOR}`,
+  "text among the co-authors": `${SQ_MESSAGE}\nmore text`,
+  "another trailer among the co-authors": `${SQ_MESSAGE}\nSigned-off-by: A <a@example.invalid>`,
+  "a record after the dashes": `${SQ_TOP}text\n\n---------\n\n${SQ_COAUTHOR}\nReviewed-by: x`,
+  "a second paragraph of co-authors": `${SQ_MESSAGE}\n\n${SQ_COAUTHOR}`,
+  "a second dashes paragraph": `${SQ_TOP}${SQ_RECORD}\n\n---------\n\n---------\n\n${SQ_COAUTHOR}`,
+  "a second dashes paragraph of another length": `${SQ_TOP}${SQ_RECORD}\n\n---\n\n---------\n\n${SQ_COAUTHOR}`,
+  "a second dashes line in the same paragraph": `${SQ_TOP}${SQ_RECORD}\n\n---------\n---------\n\n${SQ_COAUTHOR}`,
+  "dashes without the co-authors": `${SQ_TOP}${SQ_RECORD}\n\n---------`,
+  "fewer dashes": `${SQ_TOP}${SQ_RECORD}\n\n--------\n\n${SQ_COAUTHOR}`,
+  "more dashes": `${SQ_TOP}${SQ_RECORD}\n\n----------\n\n${SQ_COAUTHOR}`,
+  "dashes with a space": `${SQ_TOP}${SQ_RECORD}\n\n--------- \n\n${SQ_COAUTHOR}`,
+  "no empty line before the dashes": `${SQ_TOP}${SQ_RECORD}\n---------\n\n${SQ_COAUTHOR}`,
+  "no empty line after the dashes": `${SQ_TOP}${SQ_RECORD}\n\n---------\n${SQ_COAUTHOR}`,
+  "two empty lines after the dashes": `${SQ_TOP}${SQ_RECORD}\n\n---------\n\n\n${SQ_COAUTHOR}`,
+  "two empty lines before the dashes": `${SQ_TOP}${SQ_RECORD}\n\n\n---------\n\n${SQ_COAUTHOR}`,
+  "prose between the record and the dashes": `${SQ_TOP}${SQ_RECORD}\n\nmore text\n\n---------\n\n${SQ_COAUTHOR}`,
+  "co-authors between the record and the dashes": `${SQ_TOP}${SQ_RECORD}\n\n${SQ_COAUTHOR}\n\n---------\n\n${SQ_COAUTHOR}`,
+  "nothing above the dashes": `\n---------\n\n${SQ_COAUTHOR}`,
+};
+const sqId = { sha: Q_GROUP, ...CC_BOT, committerName: "GitHub", committerEmail: "noreply@github.com" };
+const sqQueue = (message, over = {}) => analyzeMergeGroup(qmCtx({
+  membership: { status: "resolved", number: 42, headAtEnqueue: Q_HEAD, candidates: [{ number: 42 }], shape: "squash", groupHeadSha: Q_GROUP },
+  squashHeadGate: { ok: true }, squashEnqueuedHead: { ok: true }, rangeIdentities: [sqId], messageBySha: { [Q_GROUP]: message }, ...over }));
+const sqLanded = (message, over = {}) => analyzePostMerge({ message, changedFiles: ["src/x.ts"], defaults: DEFAULTS_OK, repoSuite: null, apiBound: true,
+  treeMatch: true, reviews: [], permissionByLogin: {}, reviewedHeadSha: Q_HEAD, suiteFile: SUITE_FILE, checkRuns: QM_GREEN, rangeIdentities: [sqId], ...over });
+
+test("PLATFORM SQUASH: the queue arm and the post-merge arm read the record above the platform's dashes and co-authors", () => {
+  assert.deepEqual(sqQueue(SQ_MESSAGE).findings, []);
+  assert.deepEqual(sqLanded(SQ_MESSAGE).findings, []);
+  // with several co-authors, and with the newline git ends a message with
+  const several = `${SQ_MESSAGE}\nCo-authored-by: Other Person <other@example.invalid>\n`;
+  assert.deepEqual(sqQueue(several).findings, []);
+  assert.deepEqual(sqLanded(several).findings, []);
+  assert.deepEqual(gateExports.parseSquashTrailers(SQ_MESSAGE), parseTrailers(`${SQ_TOP}${SQ_RECORD}\n\n${SQ_COAUTHOR}`), "the record is parsed whole, by the same parser");
+});
+
+test("PLATFORM SQUASH: every other shape reads as before, on both arms", () => {
+  assert.deepEqual([sqQueue(SQ_MESSAGE).findings, sqLanded(SQ_MESSAGE).findings], [[], []], "the exact form is read, so each case below fails by its own change");
+  for (const [name, message] of Object.entries(SQ_REFUSED)) {
+    assert.deepEqual(gateExports.parseSquashTrailers(message), parseTrailers(message), name);
+    assert.ok(parseTrailers(message).errors.length > 0, `${name}: the shape is one parseTrailers refuses`);
+    assert.ok(sqLanded(message).findings.some((f) => f.code === "no-record" && f.severity === "error"), `${name}: post-merge`);
+    // the queue arm judges the commit's named agent; a shape whose agent parseTrailers still reads is not its finding
+    const named = parseTrailers(message).assisted.some((a) => !a.isNone);
+    assert.equal(qmErrors(sqQueue(message)).includes("agent-commit-no-assisted"), !named, `${name}: queue`);
+  }
+  const crlf = SQ_MESSAGE.replace(/\n/g, "\r\n");
+  assert.deepEqual(gateExports.parseSquashTrailers(crlf), parseTrailers(crlf), "other line endings read as before");
+});
+
+test("PLATFORM SQUASH: the record above the dashes is still judged in full", () => {
+  const swap = (from, to) => { assert.ok(SQ_MESSAGE.includes(from)); return SQ_MESSAGE.replace(from, to); };
+  for (const [name, message, code] of [
+    ["a review nobody cast", swap("Assisted-by: Claude", `${Q_REVIEWED_LINE}\nAssisted-by: Claude`), "reviewed-by-fabricated"],
+    ["another suite version", swap("2026.06", "2026.05"), "gate-suite-fabricated"],
+    ["another accountable", swap("(@groganz)", "(@other)"), "gate-suite-fabricated"],
+    ["prose in the record", swap("Gate-suite:", "some prose\nGate-suite:"), "no-record"],
+    ["no agent named", swap("Assisted-by: Claude Code (claude-opus-5-6)\nAssisted-by: Codex (gpt-6.3-astra)", "Assisted-by: none"), "agent-commit-no-assisted"],
+  ]) assert.ok(sqLanded(message).findings.some((f) => f.code === code && f.severity === "error"), name);
+  const none = sqQueue(swap("Assisted-by: Claude Code (claude-opus-5-6)\nAssisted-by: Codex (gpt-6.3-astra)", "Assisted-by: none"));
+  assert.ok(qmErrors(none).includes("agent-commit-no-assisted"));
+});
+
+test("PLATFORM SQUASH: no other commit is read past the dashes", () => {
+  const base = { changedFiles: ["src/x.ts"], defaults: DEFAULTS_OK, repoSuite: null, rangeIdentities: [sqId], messageBySha: { [Q_GROUP]: SQ_MESSAGE } };
+  assert.ok(analyzePreMerge(base).findings.some((f) => f.code === "agent-commit-no-assisted"), "the pre-merge arm is unchanged");
+  const merge = resolveQueuedPr({ groupHeadSha: Q_GROUP, parents: [Q_BASE, Q_HEAD], queuePulls: [{ number: 42, head: { sha: Q_HEAD } }] });
+  assert.ok(qmErrors(sqQueue(SQ_MESSAGE, { membership: merge })).includes("agent-commit-no-assisted"), "a merge-shaped group");
+  assert.ok(qmErrors(sqQueue(SQ_MESSAGE, { rangeIdentities: [{ ...sqId, sha: Q_OLD }], messageBySha: { [Q_OLD]: SQ_MESSAGE } })).includes("agent-commit-no-assisted"), "a commit that is not the group head");
+  const commits = [Q_OLD, Q_HEAD].map((sha) => ({ ...sqId, sha, message: SQ_MESSAGE, changedFiles: ["src/x.ts"] }));
+  assert.ok(sqLanded(SQ_MESSAGE, { landedRange: { shape: "rebase", base: Q_BASE, head: Q_HEAD, commits } }).findings.some((f) => f.code === "no-record"), "a rebase landing's own commits");
 });
