@@ -6,9 +6,11 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -75,6 +77,8 @@ test("wp-drupal-uat-run: an unknown sites-from is refused before anything else",
 
 const WP = "extensions/cinatra-ai/wordpress-mcp-connector/cinatra/dev/services";
 const DRUPAL = "extensions/cinatra-ai/drupal-mcp-connector/cinatra/dev/services";
+/** From one of these two folders to the root of the checkout. */
+const UP = "../../../../../../";
 /** The same path in a connector whose pinned commit is older than the move. */
 const older = (file) => file.replace("/cinatra/dev/services", "/dev-services");
 /** The two compose files with these sources for the mount of the plugin and of the module. */
@@ -84,8 +88,8 @@ const composeFiles = (plugin, module) => ({
 });
 const FILES = {
   ...composeFiles("${WORDPRESS_DEV_PLUGIN_DIR:-./wordpress-plugin}", "${DRUPAL_DEV_MODULE_DIR:-./drupal-module}"),
-  "dev/wordpress-plugin/cinatra.php": "",
-  "dev/drupal-module/cinatra/cinatra.module": "",
+  "dev/wordpress-plugin/cinatra.php": "the plugin",
+  "dev/drupal-module/cinatra/cinatra.module": "the module",
 };
 const WRITTEN_OUT = { ...FILES, ...composeFiles("./wordpress-plugin", "./drupal-module") };
 
@@ -101,8 +105,11 @@ case "$*" in
 esac
 `;
 
-/** Run the script in a checkout with `files` and `links`; Docker fails for a call that contains `failOn`. */
-function start({ files = FILES, links = {}, failOn = "no such call", modules = "node\ncinatra" } = {}) {
+/**
+ * Run the script in a checkout with `files` and `links`; Docker fails for a call
+ * that contains `failOn`. `after` gets the checkout's folder before it is removed.
+ */
+function start({ files = FILES, links = {}, failOn = "no such call", modules = "node\ncinatra", after } = {}) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "uat-sites-")));
   try {
     for (const [file, text] of Object.entries({ ...files, "bin/docker": DOCKER })) {
@@ -126,6 +133,7 @@ function start({ files = FILES, links = {}, failOn = "no such call", modules = "
         COMPOSE_PROJECT_NAME: "of-the-caller",
       },
     });
+    after?.(root);
     const lines = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [];
     return {
       status,
@@ -159,18 +167,98 @@ test("start-connector-sites: core's services, then each site under its file's ow
   assert.equal(calls[2].module, `ROOT/${DRUPAL}/drupal-module`);
 });
 
+/** `after` for start(): each mounted folder is a real one with a copy of its clone, and the clone is intact. */
+const copiesStand = (place = (file) => file) => (root) => {
+  for (const [folder, clone, file, text] of [
+    [`${WP}/wordpress-plugin`, "dev/wordpress-plugin", "cinatra.php", "the plugin"],
+    [`${DRUPAL}/drupal-module`, "dev/drupal-module/cinatra", "cinatra.module", "the module"],
+  ]) {
+    const mounted = path.join(root, place(folder));
+    assert.ok(lstatSync(mounted).isDirectory(), `${mounted} is a real folder`);
+    assert.deepEqual(readdirSync(mounted), [file]);
+    assert.equal(readFileSync(path.join(mounted, file), "utf8"), text);
+    assert.equal(readFileSync(path.join(root, clone, file), "utf8"), text);
+  }
+};
+
 test("start-connector-sites: a mount that is written out holds the clone too, in the new and in the old folder", () => {
   for (const place of [(file) => file, older]) {
     const files = Object.fromEntries(Object.entries(WRITTEN_OUT).map(([file, text]) => [place(file), text]));
-    const { status, out } = start({ files });
+    const { status, out } = start({ files, after: copiesStand(place) });
     assert.equal(status, 0, out);
   }
 });
 
-test("start-connector-sites: a folder left over at the mount is replaced by the clone", () => {
-  const left = { [`${WP}/wordpress-plugin/cinatra.php/a-folder`]: "", [`${DRUPAL}/drupal-module/cinatra.module/a-folder`]: "" };
-  const { status, out } = start({ files: { ...WRITTEN_OUT, ...left } });
-  assert.equal(status, 0, out);
+test("start-connector-sites: a folder, a file or a link left over at the mount is replaced by the clone", () => {
+  const [plugin, module] = [`${WP}/wordpress-plugin`, `${DRUPAL}/drupal-module`];
+  const untouched = (root) => {
+    copiesStand()(root);
+    assert.equal(readFileSync(path.join(root, "elsewhere/sentinel"), "utf8"), "keep");
+  };
+  for (const { files = {}, links } of [
+    { files: { [`${plugin}/cinatra.php/a-folder`]: "", [`${module}/left`]: "" } },
+    { files: { [plugin]: "a file", [module]: "a file" } },
+    { links: { [plugin]: `${UP}elsewhere`, [module]: `${UP}elsewhere` } },
+    { links: { [plugin]: `${UP}dev/wordpress-plugin`, [module]: `${UP}dev/drupal-module/cinatra` } },
+    { links: { [plugin]: "nowhere", [module]: "nowhere" } },
+  ]) {
+    const { status, out } = start({
+      files: { ...WRITTEN_OUT, ...files, "elsewhere/sentinel": "keep" },
+      links,
+      after: untouched,
+    });
+    assert.equal(status, 0, out);
+  }
+});
+
+test("start-connector-sites: a site folder reached through a link is refused, and nothing behind the link is deleted", () => {
+  for (const [services, mount, clone] of [
+    [WP, "wordpress-plugin", "dev/wordpress-plugin"],
+    [DRUPAL, "drupal-module", "dev/drupal-module/cinatra"],
+  ]) {
+    const connector = path.dirname(path.dirname(path.dirname(services)));
+    for (const [link, below, layout] of [
+      [services, "", services],
+      [path.dirname(services), "services/", services],
+      [connector, "cinatra/dev/services/", services],
+      [older(services), "", older(services)],
+      [connector, "dev-services/", older(services)],
+    ]) {
+      const behind = `elsewhere/${below}`;
+      const files = {
+        ...Object.fromEntries(Object.entries(WRITTEN_OUT).filter(([file]) => !file.startsWith(`${services}/`))),
+        [`${behind}compose.yml`]: WRITTEN_OUT[`${services}/compose.yml`],
+        [`${behind}${mount}/sentinel`]: "keep",
+      };
+      const { status, out, calls } = start({
+        files,
+        links: { [link]: path.relative(path.dirname(link), "elsewhere") },
+        after: (root) => {
+          assert.deepEqual(readdirSync(path.join(root, behind, mount)), ["sentinel"], link);
+          assert.ok(existsSync(path.join(root, clone)));
+          for (const other of [`${WP}/wordpress-plugin`, `${DRUPAL}/drupal-module`]) {
+            if (!other.startsWith(services)) assert.ok(!existsSync(path.join(root, other)), "nothing was copied");
+          }
+        },
+      });
+      assert.equal(status, 1, out);
+      assert.ok(out.includes(`::error::${layout} is reached through a link`), out);
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+
+test("start-connector-sites: a clone that lies behind a link is refused, so the copy never deletes it", () => {
+  const files = { ...WRITTEN_OUT, [`${WP}/wordpress-plugin/cinatra.php`]: "the plugin" };
+  delete files["dev/wordpress-plugin/cinatra.php"];
+  const { status, out, calls } = start({
+    files,
+    links: { "dev/wordpress-plugin": `../${WP}/wordpress-plugin` },
+    after: (root) => assert.equal(readFileSync(path.join(root, WP, "wordpress-plugin/cinatra.php"), "utf8"), "the plugin"),
+  });
+  assert.equal(status, 1, out);
+  assert.ok(out.includes("::error::dev/wordpress-plugin is reached through a link"), out);
+  assert.deepEqual(calls, []);
 });
 
 test("start-connector-sites: nothing starts when a compose file, its name or a clone is missing", () => {

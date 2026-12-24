@@ -16,7 +16,7 @@ set -euo pipefail
 # The logs printed here are those of a site that did not start. No credential of
 # the application is in them: the application connects to the sites later.
 
-ROOT="$PWD"
+ROOT="$(pwd -P)"
 WAIT_SECONDS=600
 
 fail() {
@@ -49,6 +49,14 @@ site_compose() {
   (cd "$(dirname "$file")" && docker compose -p "$project" -f "$file" "$@")
 }
 
+# <folder>: refuses a folder of the checkout that is reached through a link.
+# place_clone deletes and copies, and a link could lead it to a folder of
+# someone else, or to the clone itself.
+own_folder() {
+  [ "$(cd "$1" && pwd -P)" = "$1" ] ||
+    fail "${1#"$ROOT"/} is reached through a link. The sites start only from folders that lie in the checkout itself."
+}
+
 # <connector> <main file of the clone that the site mounts>
 check_site() {
   local file
@@ -59,12 +67,16 @@ check_site() {
   [ -n "$(project_name "$1")" ] || fail "The compose file of $1 has no top-level name."
   # Docker would create an empty folder in place of a missing clone.
   [ -f "$ROOT/$2" ] || fail "$2 is missing. It is cloned before the sites start."
+  own_folder "$(dirname "$file")"
+  own_folder "$(dirname "$ROOT/$2")"
 }
 
 # <connector> <clone> <folder>: copies the clone into the folder beside the compose
 # file that the site mounts. The clone stays: the connectors look for it there.
+# check_site has refused both folders if a link leads to them; a link at the
+# mounted folder itself is removed, not followed.
 place_clone() {
-  PLACED="$(dirname "$(compose_file "$1")")/$3"
+  PLACED="$(dirname "$(compose_file "$1")")/${3:?}"
   rm -rf "$PLACED"
   mkdir "$PLACED"
   cp -a "$ROOT/$2/." "$PLACED"
