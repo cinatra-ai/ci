@@ -5330,6 +5330,7 @@ process.stdout.write(JSON.stringify(args.includes('--slurp')?[value]:value,
   gateOk(); enqueue();
   // the body stands corrected, but the group was built from another text: what would land is not what was judged
   for (const other of [machineMessage.replace("2026.12", "2026.11"), machineMessage.replace(/Gate-suite:.*\nAccountable:.*\n/, ""),
+    machineMessage.replace("Claude Code (claude-opus-5-6)", "none"), machineMessage.replace("claude-opus-5-6", "claude-opus-5-5"),
     machineMessage.replace("Assisted-by:", "Reviewed-by: A Person <a@example.invalid> (@a-person, tier=maintainer)\nAssisted-by:")]) {
     const group = asBot(inLineTree, ahead, other);
     api[oldRoot + "/commits/" + group + "/pulls"] = [];
@@ -7673,7 +7674,7 @@ const SQ_REFUSED = {
   "nothing above the dashes": `\n---------\n\n${SQ_COAUTHOR}`,
 };
 const sqId = { sha: Q_GROUP, ...CC_BOT, committerName: "GitHub", committerEmail: "noreply@github.com" };
-const sqQueue = (message, over = {}) => analyzeMergeGroup(qmCtx({
+const sqQueue = (message, over = {}) => analyzeMergeGroup(qmCtx({ declaredGateArm: parseTrailers(`Refs #41\n\n${SQ_RECORD}\n`),
   membership: { status: "resolved", number: 42, headAtEnqueue: Q_HEAD, candidates: [{ number: 42 }], shape: "squash", groupHeadSha: Q_GROUP },
   squashHeadGate: { ok: true }, squashEnqueuedHead: { ok: true }, rangeIdentities: [sqId], messageBySha: { [Q_GROUP]: message }, ...over }));
 const sqLanded = (message, over = {}) => analyzePostMerge({ message, changedFiles: ["src/x.ts"], defaults: DEFAULTS_OK, repoSuite: null, apiBound: true,
@@ -7699,16 +7700,23 @@ test("QUEUE MACHINE ARM: the squash commit's own message must carry the judged r
     ["a review nobody cast", swap("Assisted-by: Claude", `${Q_REVIEWED_LINE}\nAssisted-by: Claude`), /message declares a Reviewed-by/],
     ["a Reviewed-by outside the record", swap("Refs #41", Q_REVIEWED_LINE), /message declares a Reviewed-by/],
     ["a malformed Reviewed-by", swap("Refs #41", "reviewed-by: someone"), /message declares a Reviewed-by/],
-    ["no Gate-suite", swap(`${QM_SUITE_LINES.join("\n")}\n`, ""), /does not carry the Gate-suite record that was judged/],
-    ["another suite version", swap("2026.06", "2026.05"), /does not carry the Gate-suite record that was judged/],
-    ["another suite", swap("cinatra-core@", "other-core@"), /does not carry the Gate-suite record that was judged/],
-    ["another Accountable", swap("(@groganz)", "(@other)"), /does not carry the Gate-suite record that was judged/],
-    ["another Accountable name", swap("Accountable: Sandro Groganz", "Accountable: Other Person"), /does not carry the Gate-suite record that was judged/],
-    ["a correction the body does not name", swap("Assisted-by: Codex (gpt-6.3-astra)", `Assisted-by: Codex (gpt-6.3-astra)\nCorrection-for: ${Q_OLD}`), /does not carry the Gate-suite record that was judged/],
+    ["no Gate-suite", swap(`${QM_SUITE_LINES.join("\n")}\n`, ""), /does not carry the record that was judged/],
+    ["another suite version", swap("2026.06", "2026.05"), /does not carry the record that was judged/],
+    ["another suite", swap("cinatra-core@", "other-core@"), /does not carry the record that was judged/],
+    ["another Accountable", swap("(@groganz)", "(@other)"), /does not carry the record that was judged/],
+    ["another Accountable name", swap("Accountable: Sandro Groganz", "Accountable: Other Person"), /does not carry the record that was judged/],
+    ["a correction the body does not name", swap("Assisted-by: Codex (gpt-6.3-astra)", `Assisted-by: Codex (gpt-6.3-astra)\nCorrection-for: ${Q_OLD}`), /does not carry the record that was judged/],
+    ["the second agent missing", swap("\nAssisted-by: Codex (gpt-6.3-astra)", ""), /does not carry the record that was judged/],
+    ["no agent where the body names two", swap("Assisted-by: Claude Code (claude-opus-5-6)\nAssisted-by: Codex (gpt-6.3-astra)", "Assisted-by: none"), /does not carry the record that was judged/],
+    ["an extra agent", swap("Assisted-by: Codex (gpt-6.3-astra)", "Assisted-by: Codex (gpt-6.3-astra)\nAssisted-by: Claude Code (claude-sonnet-5-6)"), /does not carry the record that was judged/],
+    ["another model id", swap("gpt-6.3-astra", "gpt-6.2-astra"), /does not carry the record that was judged/],
+    ["another agent name", swap("Assisted-by: Codex", "Assisted-by: Coder"), /does not carry the record that was judged/],
+    ["a duplicated agent", swap("Assisted-by: Codex (gpt-6.3-astra)", "Assisted-by: Codex (gpt-6.3-astra)\nAssisted-by: Codex (gpt-6.3-astra)"), /does not carry the record that was judged|record is malformed/],
+    ["a line with a key the parser does not know", swap("Assisted-by: Codex", "Ticket: 7\nAssisted-by: Codex"), /does not carry the record that was judged/],
     ["a delegation trailer", swap("Refs #41", "Merge-authorization: delegated-v1 x"), /message declares a delegation/],
     ["a delegation pointer", swap("Refs #41", "Merge authorization: x"), /message declares a delegation/],
     ["a malformed record", swap("Accountable:", "Gate-suite: cinatra-core@2026.06\nAccountable:"), /record is malformed/],
-    ["text after the platform's co-authors", `${SQ_MESSAGE}\n\nmore text`, /record is malformed|does not carry the Gate-suite record/],
+    ["text after the platform's co-authors", `${SQ_MESSAGE}\n\nmore text`, /record is malformed|does not carry the record/],
     ["an empty message", "\n", /message could not be read/],
     ["an unread message", undefined, /message could not be read/],
   ]) {
@@ -7718,9 +7726,33 @@ test("QUEUE MACHINE ARM: the squash commit's own message must carry the judged r
   }
   if (admitted(SQ_MESSAGE, { messageBySha: undefined })[1] !== false) wrong.push("no messages read");
   assert.deepEqual(wrong, []);
+  // the order of the record's lines and the text around it do not matter
+  assert.deepEqual(admitted(swap("Assisted-by: Claude Code (claude-opus-5-6)\nAssisted-by: Codex (gpt-6.3-astra)", "Assisted-by: Codex (gpt-6.3-astra)\nAssisted-by: Claude Code (claude-opus-5-6)")), ["gate-suite", true]);
+  assert.deepEqual(admitted(swap("Refs #41", "Other text.\n\n    Merge authorization: an indented example")), ["gate-suite", true]);
   // the approval keeps its authority whatever the message says; a merge-shaped group lands no message made from the body
   assert.deepEqual(admitted(single, { approvedHeadCheck: qmApproval({ reviews: [QM_REVIEW] }), messageBySha: {} }), ["review", true]);
   assert.equal(analyzeMergeGroup(qmCtx()).authority?.ok, true);
+});
+
+test("QUEUE MACHINE ARM: the platform's real group commits carry their pull request body's record whole", () => {
+  // The bodies the queue read and the messages it wrote on 2026-12-24: cinatra#6789 with three
+  // commits (group commit e5deafe1) and cinatra#6736 with one (group commit 398f4a42).
+  const top = "Gate-suite: cinatra-core@2026.12.2\nAccountable: Sandro Groganz <sandro@cinatra.ai> (@groganz)\nAssisted-by: Claude Code (claude-opus-5-6)";
+  const several = `Refs #6784\n\nRefs #6784\n\n${top}\nAssisted-by: Codex (gpt-6.3-astra)\n`;
+  const one = `Refs #5576\n\nRefs #5576\n\n${top}\n`;
+  const suiteFile = { ok: true, value: { ...SUITE_FILE.value, version: "2026.12.2" } };
+  for (const [name, body, message] of [
+    ["several commits", several, `fix(security): no host service hands the instance's MCP client to a connector (#6789)\n\n${several}\n---------\n\n${SQ_COAUTHOR}`],
+    ["one commit", one, `docs(agents): how an agent step declares a review, a choice or a form (#6736)\n\n${one}\n${SQ_COAUTHOR}`],
+  ]) {
+    const declared = parseTrailers(body);
+    assert.deepEqual(declared.errors, [], name);
+    const queue = (landed) => sqQueue(landed, { suiteFile, declaredGateArm: declared });
+    const r = queue(message);
+    assert.deepEqual([r.authority, r.findings], [{ name: "gate-suite", ok: true, reason: null }, []], name);
+    assert.deepEqual(sqLanded(message, { suiteFile }).findings, [], `${name}: post-merge`);
+    assert.equal(queue(message.replace("Claude Code (claude-opus-5-6)", "Claude Code (claude-opus-5-5)")).authority?.ok, false, `${name}: another agent`);
+  }
 });
 
 test("PLATFORM SQUASH: every other shape reads as before, on both arms", () => {

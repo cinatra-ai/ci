@@ -77,12 +77,20 @@ the authority `gate-suite` only when all of these hold:
   the pre-merge analysis computes for the record; there is no second verifier;
 - for a squash-shaped group, the group commit's own message carries the judged
   record: it can be read, parses without an error, has no `Reviewed-by:` and no
-  delegation line, and names the same `Gate-suite`, `Accountable` and
-  `Correction-for` as the body. The machine authority thus binds the text that
-  lands to the record that was judged. A body corrected after the queue built the
-  group is refused; put the pull request into the queue again.
+  delegation line, and its record paragraph holds the same lines as the body's,
+  each as often. This covers every line of the record, `Assisted-by` and unknown
+  keys included; only the order, the text around the record and the platform's
+  `Co-authored-by:` lines do not count. The machine authority thus binds the text
+  that lands to the record that was judged. A body corrected after the queue built
+  the group is refused; put the pull request into the queue again.
 
 Anything else is a `queue-approved-head` error that names the condition.
+
+The consuming repository's queue must squash with the pull request body as the
+commit message (`squash_merge_commit_message: PR_BODY`). With any other setting
+the group commit carries another text, and the machine authority refuses it. The
+binding of the landed text covers squash-shaped groups only: a merge-shaped group
+lands the pull request's own commits, and its message is not compared.
 
 A queue with the SQUASH merge method builds the group head as one commit on
 the base, so `parents` is then `[baseSha]` alone. The engine reads the pull

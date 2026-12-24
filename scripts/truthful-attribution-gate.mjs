@@ -456,13 +456,24 @@ export function parseTrailers(message) {
     hasHumanArm: reviewed.length > 0,
     hasGateArm: Boolean(gateSuite && accountable),
     hasDelegatedArm: Boolean(authorization),
+    // Every line of the record paragraph as it stands, whatever its key; only the
+    // co-author lines, which the platform adds itself, are not part of the record.
+    recordLines: block.filter((l) => !PLATFORM_COAUTHOR_RE.test(l)).map((l) => l.trimEnd()),
   };
+}
+
+/** True when two parsed records hold the same lines, each as often; their order does not matter. */
+function sameRecord(a, b) {
+  const lines = (p) => (Array.isArray(p?.recordLines) && p.recordLines.length > 0 ? JSON.stringify([...p.recordLines].sort()) : null);
+  return lines(a) !== null && lines(a) === lines(b);
 }
 
 // The line the platform writes between the pull request body and its own
 // `Co-authored-by:` lines when a merge queue squashes several commits.
 const SQUASH_SEPARATOR = "---------";
 const PLATFORM_COAUTHOR_RE = /^Co-authored-by:[ \t]+\S.*$/;
+/** A line that asks for the delegated arm: the trailer, or the pointer in a pull request body. */
+const DELEGATION_LINE_RE = /^Merge[ -]authorization:/im;
 
 /**
  * Read the record of a commit the PLATFORM built by squashing a pull request.
@@ -4858,8 +4869,8 @@ function queuedDelegation(ctx) {
 /**
  * What lands under the machine arm is the squash commit's own message, not the
  * pull request body that was judged, and nobody approved either. So the message
- * must carry the judged record: the same Gate-suite, Accountable and
- * Correction-for, and no other claim. Returns the refusal, or null.
+ * must carry the judged record whole: the same record lines, each as often, and
+ * no other claim. Returns the refusal, or null.
  */
 function landedRecordRefusal(ctx) {
   const m = ctx.membership;
@@ -4867,11 +4878,10 @@ function landedRecordRefusal(ctx) {
   const message = (ctx.messageBySha || {})[m.groupHeadSha];
   if (typeof message !== "string" || message.trim() === "") return "the group commit's message could not be read";
   if (/^[ \t]*Reviewed-by[ \t]*:/im.test(message)) return "the group commit's message declares a Reviewed-by";
-  if (/^[ \t]*Merge[ -]authorization[ \t]*:/im.test(message)) return "the group commit's message declares a delegation";
+  if (DELEGATION_LINE_RE.test(message)) return "the group commit's message declares a delegation";
   const landed = parseSquashTrailers(message);
   if (landed.errors.length > 0) return `the group commit's record is malformed (${landed.errors.join("; ")})`;
-  const claims = (p) => JSON.stringify([p?.gateSuite?.suite, p?.gateSuite?.version, p?.accountable?.name, p?.accountable?.email, p?.accountable?.login, p?.correctionFor].map((v) => v ?? null));
-  if (landed.hasGateArm !== true || claims(landed) !== claims(ctx.declaredGateArm)) return "the group commit's message does not carry the Gate-suite record that was judged";
+  if (landed.hasGateArm !== true || !sameRecord(landed, ctx.declaredGateArm)) return "the group commit's message does not carry the record that was judged";
   return null;
 }
 /**
@@ -5683,7 +5693,7 @@ function main() {
     if (client && args.pr) {
       try {
         const pr = client.pr(args.pr);
-        ctx.delegationRequested = /^Merge authorization:|^Merge-authorization:/im.test(pr.body || "");
+        ctx.delegationRequested = DELEGATION_LINE_RE.test(pr.body || "");
         ctx.prAuthorLogin = pr.user?.login;
         ctx.reviewedHeadSha = args["head-sha"] || pr.head?.sha;
         ctx.reviews = checkedReviews(client.listReviews(args.pr));
@@ -5815,7 +5825,7 @@ function main() {
         // The verification-boundary record is read off the pull request body by
         // the SAME parser the pre-merge arm uses.
         const declared = parseTrailers(pr.body || "");
-        ctx.delegationRequested = /^Merge authorization:|^Merge-authorization:/im.test(pr.body || "");
+        ctx.delegationRequested = DELEGATION_LINE_RE.test(pr.body || "");
         ctx.declaredAuthorization = declared.authorization;
         // Any line that starts like a Reviewed-by claims a review, well-formed or not.
         ctx.declaredRecord = { errors: declared.errors, reviewedBy: /^[ \t]*Reviewed-by[ \t]*:/im.test(pr.body || "") };
