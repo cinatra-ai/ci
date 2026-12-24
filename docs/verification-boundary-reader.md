@@ -74,7 +74,13 @@ the authority `gate-suite` only when all of these hold:
 - the changed files were measured, there is at least one, and the high-risk
   classification reads the change as not high-risk without an error;
 - the declared Gate-suite verifies at the enqueued head. This is the same verdict
-  the pre-merge analysis computes for the record; there is no second verifier.
+  the pre-merge analysis computes for the record; there is no second verifier;
+- for a squash-shaped group, the group commit's own message carries the judged
+  record: it can be read, parses without an error, has no `Reviewed-by:` and no
+  delegation line, and names the same `Gate-suite`, `Accountable` and
+  `Correction-for` as the body. The machine authority thus binds the text that
+  lands to the record that was judged. A body corrected after the queue built the
+  group is refused; put the pull request into the queue again.
 
 Anything else is a `queue-approved-head` error that names the condition.
 

@@ -1650,8 +1650,10 @@ export function resolveQueuedPr({ groupHeadSha = null, parents = [], queuePulls 
  * its commit_id reads.
  *
  * `absent` is true only when the approvals were READ and none counts at the
- * enqueued head. An approval whose time, reviewer permission or standing at the
- * head could not be read leaves it false: not knowing is not absence.
+ * enqueued head. An approval whose time, commit, reviewer permission (missing, or
+ * a value this gate does not know) or standing at the head could not be read, or
+ * that ties with another decision of its reviewer, leaves it false: not knowing
+ * is not absence.
  */
 export function verifyQueuedApprovedHead({ headAtEnqueue, reviews, prAuthorLogin = null, permissionByLogin = null, approvalAt = null } = {}) {
   const want = typeof headAtEnqueue === "string" && headAtEnqueue !== "" ? headAtEnqueue.toLowerCase() : null;
@@ -1662,9 +1664,11 @@ export function verifyQueuedApprovedHead({ headAtEnqueue, reviews, prAuthorLogin
     if (read.problem) return { ok: false, absent: false, approvedHeads: [], reason: `the queued pull request's reviews read malformed (${read.problem}) — failing closed` };
     const rows = qualifiedLatestApprovals(read.rows, { prAuthorLogin, permissionByLogin, strict: true }).sort((a, b) => b.t - a.t);
     const approvedHeads = [...new Set(rows.map(({ r }) => r.commit_id))];
-    const unread = read.rows.some((r) => r.state === "APPROVED" && r.user?.login
-      && String(r.user.login).toLowerCase() !== String(prAuthorLogin ?? "").toLowerCase()
-      && (submittedOf(r) === null || typeof permissionByLogin?.[r.user.login] !== "string"));
+    const loginOf = (r) => String(r.user?.login ?? "").toLowerCase();
+    const tied = (r) => read.rows.some((o) => ["CHANGES_REQUESTED", "DISMISSED"].includes(o.state)
+      && loginOf(o) === loginOf(r) && submittedOf(o) === submittedOf(r));
+    const unread = read.rows.some((r) => r.state === "APPROVED" && loginOf(r) !== String(prAuthorLogin ?? "").toLowerCase()
+      && (submittedOf(r) === null || typeof r.commit_id !== "string" || !isKnownPermission(permissionByLogin?.[r.user?.login]) || tied(r)));
     if (rows.length === 0) return { ok: false, absent: !unread, approvedHeads, reason: `no live, qualified approval stands on the queued pull request (enqueued head ${want.slice(0, 8)})` };
     const answers = rows.map(({ r, login }) => ({ login, at: approvalAt(r, want) }));
     if (answers.some(({ at }) => at && at.ok === true)) return { ok: true, absent: false, approvedHeads, reason: null };
@@ -3666,13 +3670,19 @@ export function makeGhClient({ repo } = {}) {
   };
 }
 
+/** The repository permissions GitHub answers, by rank. `none` is an answer (an account without access) and meets no tier. */
+const PERMISSION_ORDER = Object.freeze({ none: -1, read: 0, triage: 1, write: 2, maintain: 3, admin: 4 });
+/** True only for a permission of that list: any other answer says nothing about the reviewer's standing. */
+function isKnownPermission(permission) {
+  return typeof permission === "string" && Object.hasOwn(PERMISSION_ORDER, permission);
+}
+
 /** Map a GitHub repo-permission ("admin"/"maintain"/"write"/"read") to a tier. */
 export function permissionMeetsTier(permission, tier) {
   // maintainer tier requires admin/maintain; peer requires write (or higher).
-  const order = { read: 0, triage: 1, write: 2, maintain: 3, admin: 4 };
-  const have = order[permission] ?? -1;
-  if (tier === "maintainer") return have >= order.maintain;
-  if (tier === "peer") return have >= order.write;
+  const have = isKnownPermission(permission) ? PERMISSION_ORDER[permission] : -1;
+  if (tier === "maintainer") return have >= PERMISSION_ORDER.maintain;
+  if (tier === "peer") return have >= PERMISSION_ORDER.write;
   return false;
 }
 
@@ -4846,6 +4856,25 @@ function queuedDelegation(ctx) {
   return { ok: Boolean(bound), reason: bound ? null : `authenticated delegation does not bind exactly this pull request, current head, frozen base and queue tree${why}` };
 }
 /**
+ * What lands under the machine arm is the squash commit's own message, not the
+ * pull request body that was judged, and nobody approved either. So the message
+ * must carry the judged record: the same Gate-suite, Accountable and
+ * Correction-for, and no other claim. Returns the refusal, or null.
+ */
+function landedRecordRefusal(ctx) {
+  const m = ctx.membership;
+  if (m?.shape !== "squash") return null;   // a merge-shaped group lands no message made from the body
+  const message = (ctx.messageBySha || {})[m.groupHeadSha];
+  if (typeof message !== "string" || message.trim() === "") return "the group commit's message could not be read";
+  if (/^[ \t]*Reviewed-by[ \t]*:/im.test(message)) return "the group commit's message declares a Reviewed-by";
+  if (/^[ \t]*Merge[ -]authorization[ \t]*:/im.test(message)) return "the group commit's message declares a delegation";
+  const landed = parseSquashTrailers(message);
+  if (landed.errors.length > 0) return `the group commit's record is malformed (${landed.errors.join("; ")})`;
+  const claims = (p) => JSON.stringify([p?.gateSuite?.suite, p?.gateSuite?.version, p?.accountable?.name, p?.accountable?.email, p?.accountable?.login, p?.correctionFor].map((v) => v ?? null));
+  if (landed.hasGateArm !== true || claims(landed) !== claims(ctx.declaredGateArm)) return "the group commit's message does not carry the Gate-suite record that was judged";
+  return null;
+}
+/**
  * The machine arm in the queue: a declared Gate-suite admits a pull request that
  * needs no human approval. `record` is analyzePreMerge's result for this same
  * context, so the Gate-suite verdict is that arm's own. Every condition must be
@@ -4864,7 +4893,7 @@ function queuedGateSuite(ctx, record) {
     : !Array.isArray(ctx.changedFiles) || ctx.changedFiles.length === 0 ? "the changed-file set is empty"
     : record.highRisk !== false || record.highRiskErrors.length > 0 ? "the change is high-risk, or its classification failed"
     : typeof head !== "string" || record.gateSuite?.headSha !== head || record.gateSuite.ok !== true ? "the Gate-suite does not verify at the enqueued head"
-    : null;
+    : landedRecordRefusal(ctx);
   return { ok: refusal === null, reason: refusal };
 }
 /** The one authority a queued pull request is admitted by: { name, ok, reason }. */
