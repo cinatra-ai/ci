@@ -198,9 +198,13 @@ def principal_hint(value, bot):
     return user.get('id') == bot['userId'] or user.get('login') == bot['login']
 
 
-def authenticate(value, bot, repo, pr):
+def publisher_matches(value, bot):
     user = value.get('user') or {}
-    require(user.get('id') == bot['userId'] and user.get('login') == bot['login'] and user.get('type') == bot['type'] and (value.get('performed_via_github_app') or {}).get('id') == bot['appId'], 'boundary publisher identity differs')
+    return user.get('id') == bot['userId'] and user.get('login') == bot['login'] and user.get('type') == bot['type'] and (value.get('performed_via_github_app') or {}).get('id') == bot['appId']
+
+
+def authenticate(value, bot, repo, pr):
+    require(publisher_matches(value, bot), 'boundary publisher identity differs')
     require(positive(value.get('id')), 'invalid comment identity')
     require(value.get('issue_url') == 'https://api.github.com/repos/'+repo+'/issues/'+str(pr)
             and value.get('html_url') == 'https://github.com/'+repo+'/pull/'+str(pr)+'#issuecomment-'+str(value['id']), 'comment belongs to another pull request')
@@ -214,11 +218,16 @@ def pull_scope(pull, repo, pr, head, repository):
     require(type(pull.get('comments')) is int and pull['comments'] >= 0, 'comment count unreadable')
 
 
-def comment_parity(listed, direct):
-    """Compare every field except the two observed optional API shape differences.
+def comment_parity(listed, direct, bot):
+    """Compare every field except the three observed API shape differences.
 
     Work on copies: stable_read must still compare complete, unchanged list
     snapshots. Values present on both endpoints are never normalized away.
+
+    A reader that cannot see a private App gets its metadata in the list but
+    null in the direct read. That is a difference of visibility only for the
+    configured bot's own comment carrying the configured App in the list row,
+    which is the row that authenticate() reads.
     """
     if not isinstance(listed, dict) or not isinstance(direct, dict):
         return False
@@ -238,6 +247,9 @@ def comment_parity(listed, direct):
             left['performed_via_github_app'] = dict(left_app)
             right['performed_via_github_app'] = dict(right_app)
             del (left if 'client_id' in left_app else right)['performed_via_github_app']['client_id']
+    elif right_app is None and publisher_matches(left, bot):
+        del left['performed_via_github_app']
+        right.pop('performed_via_github_app', None)
     return canonical(left) == canonical(right)
 
 
@@ -261,7 +273,7 @@ def snapshot(api, repo, pr, head, bot):
     for row in comments:
         if protocol_comment(row):
             direct = api(root+'/issues/comments/'+str(row['id']))
-            require(comment_parity(row, direct), 'direct/list comment read differs')
+            require(comment_parity(row, direct, bot), 'direct/list comment read differs')
             if principal_hint(row, bot): relevant.append(row)
     end = api(root+'/pulls/'+str(pr))
     pull_scope(end, repo, pr, head, repository)
