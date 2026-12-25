@@ -49,7 +49,7 @@ if(d.movingMetadata && seen.filter(x=>x===root).length+Number(e===root)>=2)for(c
 if(e===root)v=d.repo;
 else if(e===root+'/pulls/7')v={...d.pull,comments:d.count??d.comments.length};
 else if(e.startsWith(root+'/issues/7/comments?per_page=100&page=')){const page=Number(e.split('=').at(-1));v=d.infinite?Array.from({length:100},(_,i)=>({id:i+1,body:''})):d.comments.slice((page-1)*100,page*100);if(d.truncated)v=[];}
-else if(e.startsWith(root+'/issues/comments/')){v=d.comments.find(x=>x.id===Number(e.split('/').at(-1)));if(d.deleted)process.exit(1);if(d.direct)v={...v,...d.direct};}
+else if(e.startsWith(root+'/issues/comments/')){v=d.comments.find(x=>x.id===Number(e.split('/').at(-1)));if(d.deleted)process.exit(1);if(d.direct)v={...v,...d.direct};if(d.directOmit){v={...v};delete v[d.directOmit];}}
 else throw Error('unexpected endpoint '+e);
 if(d.move && e===root+'/pulls/7' && seen.filter(x=>x===e).length===3)v={...v,head:{sha:'b'.repeat(40)}};
 if(d.secondList && e===root+'/issues/7/comments?per_page=100&page=1' && seen.includes(e))v=d.secondList;
@@ -66,8 +66,9 @@ process.stdout.write(JSON.stringify(v));
 }
 function refused(r, why) { assert.notEqual(r.status, 0, r.stdout); assert.equal(r.stdout, ""); if (why) assert.match(r.stderr, why); }
 
-test("canonical module retains exact merged private producer bytes", () => {
-  assert.equal(createHash("sha256").update(fs.readFileSync(MODULE)).digest("hex"), "ef30c4c14b7f4532bb55ae923e77924dc86451d18d08f88a17bfd121f29d66c5");
+test("module retains the exact documented bytes derived from the private producer", () => {
+  assert.equal(createHash("sha256").update(fs.readFileSync(MODULE)).digest("hex"), "3a2c6ad552470b345d4f3c774c5e9bb110627a97c8276636faa9ae8d6daf3a7e");
+  assert.match(fs.readFileSync(path.join(ROOT, "docs/verification-boundary-reader.md"), "utf8"), /3a2c6ad552470b345d4f3c774c5e9bb110627a97c8276636faa9ae8d6daf3a7e/);
 });
 test("real CLI accepts unchanged producer golden with fixed GETs and current-view output", t => {
   const f = fixture(t); assert.equal(f.add().body, GOLDEN);
@@ -155,3 +156,33 @@ test("canonical producer receipts still require exact live repository/PR/schema 
 test("two internally consistent snapshots that changed still fail stable-read equality", t => {
   const f = fixture(t); f.add(); f.data.movingMetadata = true; refused(f.run(), /boundary reads moved/);
 });
+
+// A workflow token cannot see the bot's private App: the comment list carries the
+// App, the direct read of the same comment carries null.
+const HIDDEN = { performed_via_github_app: null };
+test("the configured bot's comment is admitted when only the direct read hides its App", t => {
+  const f = fixture(t); f.add("candidate-pending-ci"); f.add("promoted");
+  f.data.direct = HIDDEN;
+  let r = f.run(); assert.equal(r.status, 0, r.stderr); assert.equal(JSON.parse(r.stdout).commentId, 101);
+  delete f.data.direct; f.data.directOmit = "performed_via_github_app";
+  r = f.run(); assert.equal(r.status, 0, r.stderr); assert.equal(JSON.parse(r.stdout).state, "promoted");
+});
+for (const [name, listed, direct, why] of [
+  ["list hides the App, direct read shows it", { performed_via_github_app: null }, { performed_via_github_app: { id: trust.bot.appId } }, /direct\/list/],
+  ["both reads hide the App", { performed_via_github_app: null }, HIDDEN, /publisher identity differs/],
+  ["list carries another App", { performed_via_github_app: { id: 1 } }, HIDDEN, /direct\/list/],
+  ["list carries an App without an ID", { performed_via_github_app: {} }, HIDDEN, /direct\/list/],
+  ["direct read carries another App", {}, { performed_via_github_app: { id: 1 } }, /direct\/list/],
+  ["direct read carries an empty App", {}, { performed_via_github_app: {} }, /direct\/list/],
+  ["comment has another user ID", { user: { id: 1, login: trust.bot.login, type: "Bot" } }, HIDDEN, /direct\/list/],
+  ["comment has another login", { user: { id: trust.bot.userId, login: "other[bot]", type: "Bot" } }, HIDDEN, /direct\/list/],
+  ["comment has another user type", { user: { id: trust.bot.userId, login: trust.bot.login, type: "User" } }, HIDDEN, /direct\/list/],
+  ["body differs", {}, { ...HIDDEN, body: GOLDEN + "changed" }, /direct\/list/],
+  ["update time differs", {}, { ...HIDDEN, updated_at: "2026-09-20T01:00:01Z" }, /direct\/list/],
+  ["direct read has an extra field", {}, { ...HIDDEN, extra: null }, /direct\/list/],
+  ["comment was edited", { updated_at: "2026-09-20T01:00:01Z" }, HIDDEN, /edited or undated/],
+]) {
+  test("hidden App metadata still refuses: " + name, t => {
+    const f = fixture(t); Object.assign(f.add(), listed); f.data.direct = direct; refused(f.run(), why);
+  });
+}

@@ -15,16 +15,31 @@ the exact repository/PR/head, complete ordered comment inventory and individual
 protocol comments, then repeats the snapshot. The source-owned principal comes
 from the engine's `config/delegated-merge-authorities.json`; only its organization
 and numeric Bot/App identity are reused. The delegation grant is not boundary
-authority. Present wrong App metadata, absent/redacted App metadata, edited
-comments, invalid canonical bytes, missing predecessors and moving reads refuse.
-No token grants, publisher command, candidate trust override or body fallback are
-provided.
+authority. Present wrong App metadata, App metadata absent from the comment list,
+edited comments, invalid canonical bytes, missing predecessors and moving reads
+refuse. No token grants, publisher command, candidate trust override or body
+fallback are provided.
 
-`scripts/boundary_receipts.py` is byte-identical to the canonical module from
-DevOps commit `7bc8509b110196af08feb4abf5cc568a5d63bb5a`, SHA256
-`ef30c4c14b7f4532bb55ae923e77924dc86451d18d08f88a17bfd121f29d66c5`.
+A token that cannot see the bot's private App reads the App in the comment list,
+but null in the direct read of the same comment. The engine accepts a null or
+absent App in the direct read only when the list row is the configured bot's own
+comment (numeric ID, login and type), carries the configured App ID, and equals
+the direct read in every other field. The publisher is always authenticated from
+the list row, never from the direct read. The reverse (no App in the list, an App
+in the direct read), no App in both reads, and any other App ID in either read
+refuse.
+
+`scripts/boundary_receipts.py` derives from the canonical module of DevOps commit
+`7bc8509b110196af08feb4abf5cc568a5d63bb5a`, SHA256
+`ef30c4c14b7f4532bb55ae923e77924dc86451d18d08f88a17bfd121f29d66c5`, and is no
+longer byte-identical to it. This repository changed only the read comparison:
+`comment_parity` takes the configured bot and applies the App rule above,
+`snapshot` passes the bot to it, and the publisher identity condition of
+`authenticate` moved unchanged into `publisher_matches`, which both use. The
+receipt grammar and publication functions are unchanged. The SHA256 here is
+`3a2c6ad552470b345d4f3c774c5e9bb110627a97c8276636faa9ae8d6daf3a7e`.
 The test asserts these bytes and executes the real CLI against synthetic GET
-transport. Its golden comment was emitted by that exact producer, not a second
+transport. Its golden comment was emitted by the original producer, not a second
 envelope implementation. The complete module is vendored to preserve one
 protocol; the hosted entrypoint calls only `stable_read`, `chain` and `verdict`,
 and never its private publication/state functions.
