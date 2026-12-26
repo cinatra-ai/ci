@@ -162,7 +162,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonical as canonicalAuthorization, parseAuthorization, verifyDelegatedReceipt } from "./delegated-merge-receipt.mjs";
 
-export const GATE_VERSION = "0.6.0";
+export const GATE_VERSION = "0.7.0";
 
 const VALID_MODES = ["warn", "enforce"];
 const VALID_ARMS = ["pre-merge", "post-merge", "merge-group"];
@@ -251,8 +251,14 @@ const IDENTITY_TRAILER_RE = /^(Co-authored-by|Signed-off-by):[ \t]+\S.*$/i;
  * matches interpret-trailers' trailer-block detection for our flat keys.
  */
 export function parseTrailers(message) {
+  return readRecord(message).parsed;
+}
+
+// Keep the presence of a fenced record separate from the public parser result.
+// A PR body may omit a record, but a conflicting copy must always fail.
+function readRecord(message, squash = false) {
   const errors = [];
-  const src = String(message);
+  const src = squash ? stripSquashSeparator(String(message)) : String(message);
   // §1 strict: LF line endings. A bare CR (or CRLF) in the message is a grammar
   // violation, not silently normalized — the record must be exactly as the spec
   // prescribes. We still split on \n after flagging so the rest can be analyzed.
@@ -310,15 +316,27 @@ export function parseTrailers(message) {
     recStart = prev.start;
     recEnd = prev.end;
   }
-  // `block` = the candidate record paragraph's lines followed by the peeled
-  // terminal identity lines, WITHOUT the blank separators (a blank line in
-  // `block` would be treated as a non-trailer line and wrongly invalidate it).
-  // If no identity suffix was peeled this collapses to the plain final paragraph.
-  const block =
-    identityLines.length > 0
-      ? [...allLines.slice(recStart, recEnd), ...identityLines]
-      : allLines.slice(recStart, recEnd);
+  // Only the closest fence pair can describe this paragraph. Compare before
+  // folding in platform trailers or trimming any part of either copy.
+  let record = allLines.slice(recStart, recEnd);
+  const close = recStart - 2;
+  let fenced = false;
+  if (close > 0 && allLines[close] === "```" && allLines[close + 1] === "") {
+    const open = allLines.lastIndexOf("```", close - 1);
+    if (open >= 0) {
+      const copy = allLines.slice(open + 1, close);
+      if (copy.some(line => OWNED_KEY_RE.test(line))) {
+        fenced = true;
+        if (copy.join(" ") === record.join(" ")) record = copy;
+        else errors.push("fenced record differs from the final paragraph");
+      }
+    }
+  }
+  const block = [...record, ...identityLines];
+  return { fenced, parsed: judgeRecord(block, errors) };
+}
 
+function judgeRecord(block, errors) {
   const assisted = []; // { name, model, isNone, raw }
   const reviewed = []; // { name, email, login, tier, raw }
   let gateSuite = null; // { suite, version, raw } | null
@@ -491,19 +509,31 @@ const DELEGATION_LINE_RE = /^Merge[ -]authorization:/im;
  * is that same commit. The pre-merge arm never calls it.
  */
 export function parseSquashTrailers(message) {
+  return readRecord(message, true).parsed;
+}
+
+// Earlier correction searches did not strip dashes. Preserve that behavior
+// unless the queue appended them to a fenced record.
+function readCorrectionRecord(message) {
   const src = String(message);
+  const stripped = stripSquashSeparator(src);
+  const { parsed, fenced } = readRecord(stripped);
+  return fenced || stripped === src ? parsed : parseTrailers(src);
+}
+
+function stripSquashSeparator(src) {
   const lines = src.split("\n");
   let end = lines.length;
   while (end > 0 && lines[end - 1] === "") end--;
   let tail = end;
   while (tail > 0 && PLATFORM_COAUTHOR_RE.test(lines[tail - 1])) tail--;
   const dashes = tail - 2;
-  if (tail === end || dashes < 2 || lines[tail - 1] !== "" || lines[dashes] !== SQUASH_SEPARATOR || lines[dashes - 1] !== "") return parseTrailers(src);
+  if (tail === end || dashes < 2 || lines[tail - 1] !== "" || lines[dashes] !== SQUASH_SEPARATOR || lines[dashes - 1] !== "") return src;
   let start = dashes - 1;
   while (start > 0 && lines[start - 1].trim() !== "") start--;
   const record = lines.slice(start, dashes - 1);
-  if (!record.some((l) => /^Assisted-by:/.test(l)) || record.some((l) => /^-+[ \t]*$/.test(l))) return parseTrailers(src);
-  return parseTrailers([...lines.slice(0, dashes), ...lines.slice(tail)].join("\n"));
+  if (!record.some((l) => /^Assisted-by:/.test(l)) || record.some((l) => /^-+[ \t]*$/.test(l))) return src;
+  return [...lines.slice(0, dashes), ...lines.slice(tail)].join("\n");
 }
 
 /**
@@ -4624,7 +4654,9 @@ export function inBranchCorrectionCover({ rangeIdentities = [], messageBySha = {
     if (!msg) return;
     // The correction's OWN record must name an agent — read exactly the way
     // check 5 reads every other commit's (the trailer block's Assisted-by).
-    if (!parseTrailers(msg).assisted.some((a) => !a.isNone)) return;
+    const { parsed, fenced } = readRecord(msg);
+    if (fenced && parsed.errors.length) return;
+    if (!parsed.assisted.some((a) => !a.isNone)) return;
     for (const line of String(msg).split(/\r?\n/)) {
       const m = line.match(CORRECTION_RE);
       if (!m) continue;
@@ -4663,6 +4695,9 @@ export function inBranchCorrectionCover({ rangeIdentities = [], messageBySha = {
  */
 export function analyzePreMerge(ctx) {
   const findings = [];
+  for (const message of ctx.fencedRecordErrors || []) {
+    findings.push({ code: "no-record", severity: "error", message });
+  }
   let gateSuite = null;   // the declared Gate-suite's one verdict; the queue arm reads it, never a second verifier
   const delegationRequested = Boolean(ctx.delegationRequested || ctx.declaredAuthorization);
   const delegated = delegationRequested && ctx.apiBound === true && ctx.delegation?.ok === true;
@@ -4955,6 +4990,12 @@ export function analyzeMergeGroup(ctx) {
   const findings = [];
   const delegationRequested = Boolean(ctx.delegationRequested || ctx.declaredAuthorization);
   const membership = ctx.membership || { status: "unresolved", number: null, candidates: [] };
+  if (membership.shape === "squash") {
+    const { parsed, fenced } = readRecord(ctx.messageBySha?.[membership.groupHeadSha] || "", true);
+    if (fenced) {
+      for (const message of parsed.errors) findings.push({ code: "no-record", severity: "error", message });
+    }
+  }
   const delegation = delegationRequested ? { name: "delegated-v1", ...queuedDelegation(ctx) } : null;
   // A valid receipt for a different group must not satisfy the delegated
   // high-risk alternative; invalid declared authority never falls back to a
@@ -5084,7 +5125,7 @@ export function selectGoverningCorrection({ targetSha, targetParsed = null, cand
   for (const c of candidates || []) {
     if (!c) continue;
     const sha = asFullSha(c.sha);
-    const parsed = c.parsed || parseTrailers(c.message ?? "");
+    const parsed = c.parsed || readCorrectionRecord(c.message ?? "");
     const points = parsed.correctionFor;
     if (!points) continue; // an ordinary commit, not a correction — not a candidate.
     if (sha && points === sha) {
@@ -5710,7 +5751,8 @@ function main() {
         // and verify it pre-merge. This is the production source that makes the
         // declared-arm fail-closed checks reachable. Absent a body record, the
         // gate still truth-checks the actual approvals via approverLogins (above).
-        const declared = parseTrailers(pr.body || "");
+        const { parsed: declared, fenced } = readRecord(pr.body || "");
+        if (fenced) ctx.fencedRecordErrors = declared.errors;
         ctx.declaredAuthorization = declared.authorization;
         if (ctx.delegationRequested) {
           const hasTrailer = /^Merge-authorization:/im.test(pr.body || "");
@@ -5824,7 +5866,8 @@ function main() {
         ctx.approverLogins = [...new Set(ctx.reviews.filter((r) => r.state === "APPROVED").map((r) => r.user?.login).filter(Boolean))];
         // The verification-boundary record is read off the pull request body by
         // the SAME parser the pre-merge arm uses.
-        const declared = parseTrailers(pr.body || "");
+        const { parsed: declared, fenced } = readRecord(pr.body || "");
+        if (fenced) ctx.fencedRecordErrors = declared.errors;
         ctx.delegationRequested = DELEGATION_LINE_RE.test(pr.body || "");
         ctx.declaredAuthorization = declared.authorization;
         // Any line that starts like a Reviewed-by claims a review, well-formed or not.

@@ -128,6 +128,15 @@ change fingerprint as the receipt's change (receipt base to merge tree). The
 emitted binding then names the group's base, not the receipt's. Anything else
 fails closed.
 
+The queue can wrap long lines in the final paragraph. To preserve the record,
+repeat it immediately above that paragraph inside a code block. Put exactly
+three backticks on each fence line and leave one empty line after the closing
+fence. Keep both copies in the same order. The gate replaces each line break
+with one space for comparison and preserves all other characters. If the
+block contains a record key, a difference fails the check. When the copies
+match, the usual rules apply to the lines inside the block. The final
+paragraph is still required.
+
 For a pull request with several commits the SQUASH queue writes the pull request
 body, then a line of nine dashes, then `Co-authored-by:` lines. The queue arm (for
 the squash-shaped group head only) and the post-merge arm (for the landed commit,
