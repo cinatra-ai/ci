@@ -64,6 +64,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  # End stalled fetches so checkout can retry before the job times out.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
 jobs:
   hot-install-canary-gate:
     name: Hot-install no-rebuild canary

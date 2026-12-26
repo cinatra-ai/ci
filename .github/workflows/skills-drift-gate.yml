@@ -99,6 +99,11 @@ permissions:
   # an already-merged commit, and failing there would red the default branch).
   pull-requests: read
 
+env:
+  # End stalled fetches so checkout can retry before the job times out.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
 jobs:
   skills-drift-gate:
     runs-on: ubuntu-latest

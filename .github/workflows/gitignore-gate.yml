@@ -26,6 +26,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # End stalled fetches so checkout can retry before the job times out.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
 jobs:
   gitignore-gate:
     runs-on: ${{ inputs.runner && fromJSON(inputs.runner) || (inputs.use_slim && 'ubuntu-slim' || 'ubuntu-latest') }}
