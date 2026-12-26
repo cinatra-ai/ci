@@ -7848,10 +7848,12 @@ test("the landed record still needs the exact delegated receipt", () => {
 });
 
 test("the queue and landing judge the same fenced Gate-suite record", () => {
-  const message = withCopy(SQ_RECORD, SQ_RECORD.replace("Accountable: ", "Accountable:\n")) + "\n\n---------\n\nCo-authored-by: Sample";
+  const record = "Note: " + "x".repeat(66) + " checked\n" + SQ_RECORD;
+  const message = withCopy(record, record.replace(" checked", "\nchecked")) + "\n\n---------\n\nCo-authored-by: Sample";
   for (const check of [sqQueue, sqLanded]) {
-    assert.deepEqual(check(message).findings, []);
-    assert.ok(check(message.replace("Gate-suite: ", "Gate-suite: other-")).findings.some(f => f.severity === "error"));
+    const context = { declaredGateArm: parseTrailers(record) };
+    assert.deepEqual(check(message, context).findings, []);
+    assert.ok(check(message.replace("Gate-suite: ", "Gate-suite: other-"), context).findings.some(f => f.severity === "error"));
   }
 });
 
@@ -7872,4 +7874,56 @@ test("a conflicting copy cannot cover an earlier branch commit", () => {
     messageBySha: { [later]: withCopy(copy, sampleRecord) },
   });
   assert.equal(cover.has(target), false);
+});
+
+for (const trailer of [
+  "Reviewed-by: Sample <sample@example.invalid> (@sample, tier=maintainer)",
+  "Gate-suite: other@2026.01",
+  "Assisted-by: none",
+]) {
+  const note = "Note: " + "checked ".repeat(7).trim();
+  const message = withCopy(`${note} ${trailer}\n${SQ_RECORD}`, `${note}\n${trailer}\n${SQ_RECORD}`);
+  for (const [stage, check] of [
+    ["pre-merge", text => {
+      const parsed = parseTrailers(text);
+      return analyzePreMerge(qmCtx({ fencedRecordErrors: parsed.errors, declaredReviewedBy: parsed.reviewed, declaredGateArm: parsed }));
+    }],
+    ["queue", sqQueue],
+    ["post-merge", sqLanded],
+  ]) {
+    test(`${stage} refuses a fenced line hiding ${trailer.split(":")[0]}`, () => {
+      const { findings } = check(message);
+      assert.ok(findings.some(f => f.severity === "error" && /fenced record differs/.test(f.message)));
+      if (stage === "pre-merge" && trailer.startsWith("Reviewed-by:")) {
+        assert.ok(findings.some(f => f.code === "reviewed-by-fabricated"));
+      }
+    });
+  }
+}
+
+test("only lines longer than 72 characters can break, preserving every original boundary", () => {
+  const note = "Note: " + "x".repeat(64) + " y";
+  const record = note + "\nAssisted-by: none";
+  const split = record.replace(" y", "\ny");
+  assert.match(parseTrailers(withCopy(record, split)).errors.join(), /fenced record differs/);
+  assert.match(parseTrailers(withCopy(split, record)).errors.join(), /fenced record differs/);
+  for (const paragraph of [sampleRecord.replace(" sha256", "\nsha256"), wrappedRecord]) {
+    assert.deepEqual(parseTrailers(withCopy(sampleRecord, paragraph)), parseTrailers(sampleRecord));
+  }
+});
+
+test("a continuation cannot introduce another key even inside a valid display field", () => {
+  const note = "Note: " + "x".repeat(65);
+  for (const key of ["rEvIeWeD-bY :", "Merge authorization:", "Standing authority:", "Signed-off-by:", "X.Ref:"]) {
+    const paragraph = `${note}\n${key} value\nAssisted-by: none`;
+    assert.match(parseTrailers(withCopy(paragraph.replace("\n", " "), paragraph)).errors.join(), /fenced record differs/);
+  }
+  const record = "Assisted-by: " + "x".repeat(50) + " Gate-suite: a";
+  assert.deepEqual(parseTrailers(record).errors, []);
+  assert.match(parseTrailers(withCopy(record, record.replace(" Gate", "\nGate"))).errors.join(), /fenced record differs/);
+});
+
+test("a language fence above the paragraph cannot borrow an earlier bare fence", () => {
+  const message = withCopy("Assisted-by: none", withCopy("Assisted-by: none", sampleRecord).replace("```", "```text"));
+  assert.deepEqual(parseTrailers(message), parseTrailers(sampleRecord));
 });

@@ -229,6 +229,28 @@ const CORRECTION_RE = /^Correction-for:[ \t]+(?<sha>[0-9a-fA-F]{40})[ \t]*$/;
 // "unknown trailer"). Unknown keys (ticket refs etc.) are ignored, not errors.
 const OWNED_KEY_RE = /^(Assisted-by|Reviewed-by|Gate-suite|Accountable|Correction-for|Merge-authorization):/;
 
+// A wrap must never turn part of a value into a separate claim. Known
+// keys count even with malformed spacing. A URL or digest has no space
+// after its colon and is not a Key: value line.
+const CONTINUATION_KEY_RE = /^[ \t]*(?:(?:Assisted-by|Reviewed-by|Gate-suite|Accountable|Correction-for|Merge[ -]authorization|Standing[ -]authority|Co-authored-by|Signed-off-by)[ \t]*:|[A-Za-z0-9][A-Za-z0-9._-]*[ \t]*:(?:[ \t]|$))/i;
+
+function matchesQueueWrap(copy, paragraph) {
+  let next = 0;
+  for (const line of copy) {
+    const first = paragraph[next++];
+    if (line === first) continue;
+    if (first === undefined || !line.startsWith(first) || [...line].length <= 72) return false;
+    let offset = first.length;
+    while (offset < line.length) {
+      const part = paragraph[next++];
+      if (part === undefined || CONTINUATION_KEY_RE.test(part)) return false;
+      if (line[offset] !== " " || !line.startsWith(part, offset + 1)) return false;
+      offset += 1 + part.length;
+    }
+  }
+  return next === paragraph.length;
+}
+
 // Git-standard auto-generated IDENTITY trailers. On `gh pr merge
 // --squash`, GitHub auto-appends a `Co-authored-by:` line as its OWN trailer
 // paragraph (a blank line separating it from the real record block). A
@@ -322,12 +344,13 @@ function readRecord(message, squash = false) {
   const close = recStart - 2;
   let fenced = false;
   if (close > 0 && allLines[close] === "```" && allLines[close + 1] === "") {
-    const open = allLines.lastIndexOf("```", close - 1);
-    if (open >= 0) {
+    let open = close - 1;
+    while (open >= 0 && !/^[ \t]*```/.test(allLines[open])) open--;
+    if (open >= 0 && allLines[open] === "```") {
       const copy = allLines.slice(open + 1, close);
       if (copy.some(line => OWNED_KEY_RE.test(line))) {
         fenced = true;
-        if (copy.join(" ") === record.join(" ")) record = copy;
+        if (matchesQueueWrap(copy, record)) record = copy;
         else errors.push("fenced record differs from the final paragraph");
       }
     }
