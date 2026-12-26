@@ -4984,6 +4984,15 @@ if(!(endpoint in api))throw Error('unexpected endpoint '+endpoint);
 // API2026 deliberately omits merge_commit_sha on both direct and associated PR objects.
 // Emulate that response unless the real read transport explicitly requests the supported contract.
 let value=api[endpoint];
+if(endpoint.endsWith('/git/ref/heads/main') && api.baseReads) {
+ value.object.sha=api.baseReads.shift();
+ if(api.testMerges) for(const row of Object.values(api)) if(row?.head?.sha && row?.base?.ref) row.merge_commit_sha=api.testMerges.shift();
+ fs.writeFileSync(process.env.DELEGATION_FIXTURE,JSON.stringify(api));
+}
+if(endpoint.endsWith('/rules/branches/main') && args.includes('--paginate') && args.includes('--slurp')) {
+ process.stdout.write(JSON.stringify(value));
+ process.exit(0);
+}
 if(endpoint.endsWith('/pulls/7') && endpoint+'#queue-readback' in api) {
  const counter=process.env.DELEGATION_FIXTURE+'.pr-reads';
  const n=fs.existsSync(counter)?Number(fs.readFileSync(counter,'utf8')):0;
@@ -5101,6 +5110,42 @@ process.stdout.write(JSON.stringify(args.includes('--slurp')?[value]:value,
   git("checkout", "--detach", siblingGroup);
   r = queue(siblingGroup, sibling); assert.notEqual(r.status, 0); assert.match(r.stdout, /merge-authorization-unverifiable/);
   assert.match(r.stdout, /does not descend from the receipt's base/); assert.equal(JSON.parse(r.stdout).queueBinding, null);
+  git("checkout", "--detach", ahead);
+  git("clone", "--bare", ".", "remote.git");
+  git("remote", "add", "origin", path.join(directory, "remote.git"));
+  const later = git("-C", "remote.git", "-c", "user.name=" + git("config", "user.name"),
+    "-c", "user.email=" + git("config", "user.email"), "commit-tree", "HEAD^{tree}", "-p", ahead, "-m", "later");
+  git("-C", "remote.git", "update-ref", "refs/heads/main", later);
+  fs.appendFileSync(path.join(directory, ".github/workflows/check.yml"), "on: push\n");
+  git("commit", "-am", "adjacent change");
+  const adjacent = git("rev-parse", "HEAD");
+  git("checkout", "--detach", head);
+  const rules = oldRoot + "/rules/branches/main";
+  const moved = (first, last = first) => {
+    api.baseReads = [first, first, last, last];
+    const result = pre();
+    delete api.baseReads;
+    return result;
+  };
+  const refused = (result, reason = /actual target or governance ref moved/) => {
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, reason);
+  };
+  refused(moved(ahead));
+  api[rules] = [[{ type: "pull_request" }]];
+  refused(moved(ahead));
+  api[rules].push([{ type: "merge_queue" }]);
+  r = moved(ahead); assert.equal(r.status, 0, r.stdout + r.stderr);
+  for (const sha of [adjacent, group, sibling, oldBase, "e".repeat(40)]) refused(moved(sha));
+  assert.equal(gateExports.hasCommitLocally(later, directory), false);
+  r = moved(ahead, later); assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(gateExports.hasCommitLocally(later, directory), true);
+  api.testMerges = ["1", "2", "3", "4"].map(digit => digit.repeat(40));
+  r = moved(ahead, later); assert.equal(r.status, 0, r.stdout + r.stderr);
+  delete api.testMerges;
+  refused(moved(ahead, adjacent), /actual target or governance ref changed during verification/);
+  git("remote", "remove", "origin");
+  delete api[rules];
   git("checkout", "--detach", group);
   // Advisory/offline reports never expose a consumable authorization binding.
   r = run("--arm", "merge-group", "--merge-group-head", group, "--merge-group-base", base, "--mode", "warn");

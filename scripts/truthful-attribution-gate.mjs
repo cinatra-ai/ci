@@ -3623,6 +3623,7 @@ export function makeGhClient({ repo } = {}) {
       return parseGhPageOutput(out);
     },
     listReviews(pr) { return ghApi(`/repos/${repo}/pulls/${pr}/reviews`, { shape: "array" }); },
+    branchRules(ref) { return ghApi(`/repos/${repo}/rules/branches/${encodeURIComponent(ref)}`, { shape: "array" }); },
     // The annotations of ONE check-run (the queue arm's pass record is one).
     checkRunAnnotations(id) { return ghApi(`/repos/${repo}/check-runs/${encodeURIComponent(id)}/annotations`, { shape: "array" }); },
     permissionOf(login) { return ghApi(`/repos/${repo}/collaborators/${login}/permission`); },
@@ -5779,10 +5780,32 @@ function main() {
         ctx.declaredAuthorization = declared.authorization;
         if (ctx.delegationRequested) {
           const hasTrailer = /^Merge-authorization:/im.test(pr.body || "");
+          // A base commit can arrive after checkout. Fetch only the exact commit read.
+          const ensureBase = sha => {
+            if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return false;
+            if (!hasCommitLocally(sha)) {
+              try {
+                execFileSync("git", ["fetch", "--no-tags", "--quiet", "origin", sha], { stdio: "ignore", timeout: 15000 });
+              } catch { return false; }
+              return hasCommitLocally(sha);
+            }
+            return true;
+          };
           ctx.delegation = hasTrailer && (!declared.authorization || declared.errors.length)
             ? { ok: false, reasons: ["declared authorization record is malformed"] }
             : verifyDelegatedReceipt({ repository: repo, pullRequest: Number(args.pr), expectedHead: ctx.reviewedHeadSha,
-              arm: "pre-merge", record: declared.authorization, mergeTree: mergedTreeOf });
+              arm: "pre-merge", record: declared.authorization,
+              mergeTree: (baseSha, headSha) => {
+                if (!hasCommitLocally(headSha)) fetchPrHeadRef(args.pr);
+                return ensureBase(baseSha) ? mergedTreeOf(baseSha, headSha) : null;
+              },
+              baseAdvance: (live, target) => {
+                try {
+                  if (!client.branchRules(target.base.ref).some(rule => rule?.type === "merge_queue")) return false;
+                } catch { return false; }
+                return ensureBase(live) && receiptChangeCarried({ receiptBase: target.base.sha, mergeTree: target.mergeTree,
+                  groupBase: live, groupHead: mergedTreeOf(live, target.headSha) }).ok === true;
+              } });
         }
         if (declared.reviewed.length) ctx.declaredReviewedBy = declared.reviewed;
         if (declared.hasGateArm) ctx.declaredGateArm = declared;
