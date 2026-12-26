@@ -182,7 +182,8 @@ export function verifyDelegatedReceipt({ repository, pullRequest, expectedHead, 
       return { number: pr.number, headSha: pr.head.sha, headRef: pr.head.ref, headRepositoryId: pr.head.repo.id,
         headRepository: pr.head.repo.full_name, baseRepositoryId: pr.base.repo.id,
         baseRepository: pr.base.repo.full_name, baseRef: pr.base.ref, state: pr.state, merged: pr.merged,
-        mergeCommit: pr.merge_commit_sha ?? null, mergedAt: pr.merged_at ?? null,
+        // While the PR is open this is GitHub's synthetic test merge, which it rebuilds on its own when the base moves.
+        mergeCommit: arm === "pre-merge" ? null : pr.merge_commit_sha ?? null, mergedAt: pr.merged_at ?? null,
         changedFiles: pr.changed_files, comments: pr.comments, body: pr.body };
     };
     const pr = read(root + "/pulls/" + number), before = snapshot(pr), ref = pointer(pr.body);

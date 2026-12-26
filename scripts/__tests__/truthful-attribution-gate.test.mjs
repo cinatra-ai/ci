@@ -4986,6 +4986,7 @@ if(!(endpoint in api))throw Error('unexpected endpoint '+endpoint);
 let value=api[endpoint];
 if(endpoint.endsWith('/git/ref/heads/main') && api.baseReads) {
  value.object.sha=api.baseReads.shift();
+ if(api.testMerges) for(const row of Object.values(api)) if(row?.head?.sha && row?.base?.ref) row.merge_commit_sha=api.testMerges.shift();
  fs.writeFileSync(process.env.DELEGATION_FIXTURE,JSON.stringify(api));
 }
 if(endpoint.endsWith('/rules/branches/main') && args.includes('--paginate') && args.includes('--slurp')) {
@@ -5139,6 +5140,9 @@ process.stdout.write(JSON.stringify(args.includes('--slurp')?[value]:value,
   assert.equal(gateExports.hasCommitLocally(later, directory), false);
   r = moved(ahead, later); assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(gateExports.hasCommitLocally(later, directory), true);
+  api.testMerges = ["1", "2", "3", "4"].map(digit => digit.repeat(40));
+  r = moved(ahead, later); assert.equal(r.status, 0, r.stdout + r.stderr);
+  delete api.testMerges;
   refused(moved(ahead, adjacent), /actual target or governance ref changed during verification/);
   git("remote", "remove", "origin");
   delete api[rules];
