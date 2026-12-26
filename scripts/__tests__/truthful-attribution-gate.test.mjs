@@ -7915,8 +7915,9 @@ test("only lines longer than 72 characters can break, preserving every original 
 test("a continuation cannot introduce another key even inside a valid display field", () => {
   const note = "Note: " + "x".repeat(65);
   for (const key of ["rEvIeWeD-bY :", "Merge authorization:", "Standing authority:", "Signed-off-by:", "X.Ref:"]) {
+    const block = `${note} ${key} value\nAssisted-by: none`;
     const paragraph = `${note}\n${key} value\nAssisted-by: none`;
-    assert.match(parseTrailers(withCopy(paragraph.replace("\n", " "), paragraph)).errors.join(), /fenced record differs/);
+    assert.match(parseTrailers(withCopy(block, paragraph)).errors.join(), /fenced record differs/);
   }
   const record = "Assisted-by: " + "x".repeat(50) + " Gate-suite: a";
   assert.deepEqual(parseTrailers(record).errors, []);
