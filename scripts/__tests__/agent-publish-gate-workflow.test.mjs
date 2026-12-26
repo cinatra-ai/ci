@@ -62,16 +62,18 @@ test("agent-publish-gate workflow: every action is pinned to a full commit", () 
 test("agent-publish-gate workflow: it checks out the caller, then this repository at the ref input into its own folder", () => {
   const steps = readWorkflow(NAME).jobs[NAME].steps;
   const checkouts = steps.filter(step => step.uses?.startsWith("actions/checkout@"));
-  assert.equal(checkouts.length, 2);
+  assert.equal(checkouts.length, 4);
   assert.equal(checkouts[0].with, undefined, "the first checkout is the caller at the event's own ref");
-  assert.deepEqual(checkouts[1].with, {
+  assert.equal(checkouts[1].with, undefined);
+  assert.deepEqual(checkouts[2].with, {
     repository: "cinatra-ai/ci",
     ref: "${{ inputs.ref }}",
     path: ".agent-publish-gate",
   });
+  assert.deepEqual(checkouts[3].with, checkouts[2].with);
   const node = steps.find(step => step.uses?.startsWith("actions/setup-node@"));
   assert.equal(String(node?.with?.["node-version"]), "24");
-  assert.ok(steps.indexOf(checkouts[1]) < steps.findIndex(step => step.run));
+  assert.ok(steps.indexOf(checkouts[3]) < steps.findIndex(step => step.run));
 });
 
 test("agent-publish-gate workflow: caller inputs reach the engine only through the environment", () => {

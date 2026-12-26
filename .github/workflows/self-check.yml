@@ -12,9 +12,19 @@ permissions:
 jobs:
   self-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout
+        id: checkout
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Checkout (retry)
+        if: steps.checkout.outcome != 'success'
+        timeout-minutes: 4
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
@@ -238,6 +248,12 @@ jobs:
             scripts/__tests__/release-workflow-pin-drift-gate.test.mjs \
             scripts/__tests__/check-meta-commentary.test.mjs \
             scripts/__tests__/meta-commentary-html.test.mjs \
+            scripts/__tests__/approval-corpus.test.mjs \
+            scripts/__tests__/attribution-arrival-excerpt.test.mjs \
+            scripts/__tests__/delegated-merge-receipt.test.mjs \
+            scripts/__tests__/docs-contract-gate.test.mjs \
+            scripts/__tests__/verification-boundary.test.mjs \
+            scripts/__tests__/wp-drupal-uat-run.test.mjs \
             scripts/__tests__/meta-commentary-surface-coverage.test.mjs
 
       - name: gate-suite index is deterministic + matches a fresh scan (offline)
@@ -258,12 +274,38 @@ jobs:
     # main and runs ONLY the parity test with CINATRA_REPO set, so the parity
     # assertion actually executes (locally it is skipped when cinatra is absent).
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout ci
+        id: checkout_ci
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Checkout ci (retry)
+        if: steps.checkout_ci.outcome != 'success'
+        timeout-minutes: 4
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Checkout cinatra (source of truth)
+        id: checkout_source
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: cinatra-ai/cinatra
+          ref: main
+          path: .cinatra-src
+          sparse-checkout: |
+            packages/sdk-extensions/src
+            scripts/audit/extension-readme-gate.mjs
+            scripts/audit/host-peer-value-import-ban.mjs
+            scripts/extensions/inventory.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout cinatra (source of truth) (retry)
+        if: steps.checkout_source.outcome != 'success'
+        timeout-minutes: 4
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: cinatra-ai/cinatra
