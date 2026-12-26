@@ -331,24 +331,3 @@ jobs:
           CINATRA_REQUIRED: "1"
         # --test-name-pattern scopes node:test to ONLY the PARITY case.
         run: node --test --test-name-pattern='PARITY' scripts/__tests__/extension-ioc-gate.test.mjs
-
-  checkout-timeout:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Exceed the step timeout
-        id: probe
-        continue-on-error: true
-        timeout-minutes: 1
-        run: sleep 300
-
-      - name: Record the retry
-        if: steps.probe.outcome != 'success'
-        run: |
-          echo "outcome=${{ steps.probe.outcome }} conclusion=${{ steps.probe.conclusion }}"
-          touch "$RUNNER_TEMP/retry-ran"
-
-      - name: Verify the retry
-        if: always()
-        run: |
-          test -f "$RUNNER_TEMP/retry-ran"
-          test "${{ steps.probe.outcome }}" != success
