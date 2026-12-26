@@ -115,14 +115,37 @@ jobs:
     steps:
       # WARN: even an infra hiccup (checkout/setup) must not redden the required
       # check while we tune false positives (spec §7 step 4). All infra steps
-      # carry continue-on-error in warn; in enforce a real infra failure surfaces.
+      # carry continue-on-error in warn; in enforce a real infra failure surfaces
+      # (of a checkout: when its second try fails too).
       - name: Checkout caller repository
+        id: checkout_caller
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Checkout caller repository (retry)
+        if: steps.checkout_caller.outcome != 'success'
+        timeout-minutes: 4
         continue-on-error: ${{ inputs.mode == 'warn' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
       - name: Checkout gate (cinatra-ai/ci)
+        id: checkout_gate
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: cinatra-ai/ci
+          ref: ${{ inputs.ref }}
+          path: .truthful-attribution-gate
+
+      - name: Checkout gate (cinatra-ai/ci) (retry)
+        if: steps.checkout_gate.outcome != 'success'
+        timeout-minutes: 4
         continue-on-error: ${{ inputs.mode == 'warn' }}
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

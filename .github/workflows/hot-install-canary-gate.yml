@@ -76,9 +76,17 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout caller repository (the host tree under test)
+        id: checkout_caller
+        timeout-minutes: 2
+        continue-on-error: true
         # No `repository:` — this gets the CALLER (the host) at the PR head, so
         # the harness + the clone-extensions composite + the workspace are the
         # exact branch-under-test copy.
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Checkout caller repository (the host tree under test) (retry)
+        if: steps.checkout_caller.outcome != 'success'
+        timeout-minutes: 4
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Assert the canary harness is present and not gutted (fail-closed)
