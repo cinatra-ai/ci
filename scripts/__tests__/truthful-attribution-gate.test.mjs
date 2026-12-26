@@ -7791,3 +7791,140 @@ test("PLATFORM SQUASH: no other commit is read past the dashes", () => {
   const commits = [Q_OLD, Q_HEAD].map((sha) => ({ ...sqId, sha, message: SQ_MESSAGE, changedFiles: ["src/x.ts"] }));
   assert.ok(sqLanded(SQ_MESSAGE, { landedRange: { shape: "rebase", base: Q_BASE, head: Q_HEAD, commits } }).findings.some((f) => f.code === "no-record"), "a rebase landing's own commits");
 });
+
+const sampleUrl = "https://github.com/sample/project/pull/42#issuecomment-1234567890";
+const sampleDigest = "sha256:" + "a".repeat(64);
+const sampleRecord = `Merge-authorization: delegated-v1 ${sampleUrl} ${sampleDigest}\nAssisted-by: Sample Tool (model)`;
+const wrappedRecord = sampleRecord.replace(" https", "\nhttps").replace(" sha256", "\nsha256");
+function withCopy(copy = sampleRecord, paragraph = wrappedRecord, fence = "```") {
+  return `Change\n\n${fence}\n${copy}\n${fence}\n\n${paragraph}`;
+}
+
+test("a queue wrap needs a complete adjacent copy and preserves the parsed record", () => {
+  const author = "Co-authored-by: Sample User <sample@example.invalid>";
+  assert.deepEqual(parseTrailers(sampleRecord).errors, []);
+  for (const tail of ["", "\n\n" + author, "\n\n---------\n\n" + author + "\n" + author + "\n"]) {
+    const read = gateExports.parseSquashTrailers;
+    assert.ok(read(wrappedRecord + tail).errors.length);
+    for (const paragraph of [wrappedRecord, sampleRecord]) {
+      assert.deepEqual(read(withCopy(sampleRecord, paragraph) + tail), read(sampleRecord + tail));
+    }
+  }
+  assert.match(parseTrailers(withCopy().replaceAll("\n", "\r\n")).errors.join(), /non-LF/);
+  const bad = sampleRecord.replace("delegated-v1", "delegated-v2");
+  assert.deepEqual(parseTrailers(withCopy(bad, bad)), parseTrailers(bad));
+});
+
+test("a different record in either position is an error even with a valid last paragraph", () => {
+  for (const changed of ["Other Tool", "Sample Other Tool", "Tool", "Tool Sample", "Sample  Tool", "Sample\tTool"]) {
+    const different = sampleRecord.replace("Sample Tool", changed);
+    for (const message of [withCopy(different, sampleRecord), withCopy(sampleRecord, different)]) {
+      assert.match(parseTrailers(message).errors.join(), /fenced record differs/);
+    }
+  }
+  const extra = "Reviewed-by: Sample User <sample@example.invalid> (@sample, tier=maintainer)\n";
+  const parsed = parseTrailers(withCopy(extra + sampleRecord, sampleRecord));
+  assert.match(parsed.errors.join(), /fenced record differs/);
+  assert.deepEqual(parsed.reviewed, []);
+});
+
+test("only the nearest exact fence with one empty separator can supply line breaks", () => {
+  for (const message of [
+    withCopy(sampleRecord, wrappedRecord, "~~~"), withCopy().replace("```", "```text"),
+    withCopy().replace("```\n\n", "``` \n\n"), withCopy().replace("```\n\n", "```\n\n\n"),
+    withCopy().replace("```\n\n", "```\n\nMore text\n\n"), withCopy(sampleRecord, ""),
+    withCopy("example"), withCopy(sampleRecord, withCopy("example")),
+  ]) assert.ok(parseTrailers(message).errors.length);
+  assert.deepEqual(parseTrailers(withCopy("example", sampleRecord)), parseTrailers(sampleRecord));
+  assert.deepEqual(parseTrailers(withCopy("Assisted-by: none", withCopy())), parseTrailers(sampleRecord));
+});
+
+test("the landed record still needs the exact delegated receipt", () => {
+  const ctx = { message: withCopy(), changedFiles: [".github/workflows/check.yml"], defaults: DEFAULTS_OK,
+    apiBound: true, reviews: [], treeMatch: true, delegation: { ok: true, reference: parseTrailers(sampleRecord).authorization } };
+  assert.deepEqual(analyzePostMerge(ctx).findings, []);
+  assert.ok(analyzePostMerge({ ...ctx, delegation: undefined }).findings.some(f => f.code === "merge-authorization-unverifiable"));
+  assert.ok(analyzePostMerge({ ...ctx, message: wrappedRecord }).findings.some(f => f.code === "no-record"));
+});
+
+test("the queue and landing judge the same fenced Gate-suite record", () => {
+  const record = "Note: " + "x".repeat(66) + " checked\n" + SQ_RECORD;
+  const message = withCopy(record, record.replace(" checked", "\nchecked")) + "\n\n---------\n\nCo-authored-by: Sample";
+  for (const check of [sqQueue, sqLanded]) {
+    const context = { declaredGateArm: parseTrailers(record) };
+    assert.deepEqual(check(message, context).findings, []);
+    assert.ok(check(message.replace("Gate-suite: ", "Gate-suite: other-"), context).findings.some(f => f.severity === "error"));
+  }
+});
+
+test("a later correction must agree with its copy before it can govern", () => {
+  const targetSha = "1".repeat(40);
+  const correction = "Correction-for: " + targetSha + "\n" + sampleRecord;
+  const message = withCopy(correction, correction.replace(sampleRecord, wrappedRecord)) + "\n\n---------\n\nCo-authored-by: Sample";
+  const select = text => gateExports.selectGoverningCorrection({ targetSha, candidates: [{ sha: "2".repeat(40), message: text }] });
+  assert.deepEqual(select(message).governing?.parsed, parseTrailers(correction));
+  assert.equal(select(message.replace("Sample Tool", "Other Tool")).governing, null);
+});
+
+test("a conflicting copy cannot cover an earlier branch commit", () => {
+  const target = "3".repeat(40), later = "4".repeat(40);
+  const copy = "Correction-for: " + target + "\n" + sampleRecord;
+  const cover = gateExports.inBranchCorrectionCover({
+    rangeIdentities: [{ sha: later }, { sha: target }],
+    messageBySha: { [later]: withCopy(copy, sampleRecord) },
+  });
+  assert.equal(cover.has(target), false);
+});
+
+for (const trailer of [
+  "Reviewed-by: Sample <sample@example.invalid> (@sample, tier=maintainer)",
+  "Gate-suite: other@2026.01",
+  "Assisted-by: none",
+]) {
+  const note = "Note: " + "checked ".repeat(7).trim();
+  const message = withCopy(`${note} ${trailer}\n${SQ_RECORD}`, `${note}\n${trailer}\n${SQ_RECORD}`);
+  for (const [stage, check] of [
+    ["pre-merge", text => {
+      const parsed = parseTrailers(text);
+      return analyzePreMerge(qmCtx({ fencedRecordErrors: parsed.errors, declaredReviewedBy: parsed.reviewed, declaredGateArm: parsed }));
+    }],
+    ["queue", sqQueue],
+    ["post-merge", sqLanded],
+  ]) {
+    test(`${stage} refuses a fenced line hiding ${trailer.split(":")[0]}`, () => {
+      const { findings } = check(message);
+      assert.ok(findings.some(f => f.severity === "error" && /fenced record differs/.test(f.message)));
+      if (stage === "pre-merge" && trailer.startsWith("Reviewed-by:")) {
+        assert.ok(findings.some(f => f.code === "reviewed-by-fabricated"));
+      }
+    });
+  }
+}
+
+test("only lines longer than 72 characters can break, preserving every original boundary", () => {
+  const note = "Note: " + "x".repeat(64) + " y";
+  const record = note + "\nAssisted-by: none";
+  const split = record.replace(" y", "\ny");
+  assert.match(parseTrailers(withCopy(record, split)).errors.join(), /fenced record differs/);
+  assert.match(parseTrailers(withCopy(split, record)).errors.join(), /fenced record differs/);
+  for (const paragraph of [sampleRecord.replace(" sha256", "\nsha256"), wrappedRecord]) {
+    assert.deepEqual(parseTrailers(withCopy(sampleRecord, paragraph)), parseTrailers(sampleRecord));
+  }
+});
+
+test("a continuation cannot introduce another key even inside a valid display field", () => {
+  const note = "Note: " + "x".repeat(65);
+  for (const key of ["rEvIeWeD-bY :", "Merge authorization:", "Standing authority:", "Signed-off-by:", "X.Ref:"]) {
+    const block = `${note} ${key} value\nAssisted-by: none`;
+    const paragraph = `${note}\n${key} value\nAssisted-by: none`;
+    assert.match(parseTrailers(withCopy(block, paragraph)).errors.join(), /fenced record differs/);
+  }
+  const record = "Assisted-by: " + "x".repeat(50) + " Gate-suite: a";
+  assert.deepEqual(parseTrailers(record).errors, []);
+  assert.match(parseTrailers(withCopy(record, record.replace(" Gate", "\nGate"))).errors.join(), /fenced record differs/);
+});
+
+test("a language fence above the paragraph cannot borrow an earlier bare fence", () => {
+  const message = withCopy("Assisted-by: none", withCopy("Assisted-by: none", sampleRecord).replace("```", "```text"));
+  assert.deepEqual(parseTrailers(message), parseTrailers(sampleRecord));
+});

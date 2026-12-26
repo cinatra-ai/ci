@@ -128,6 +128,25 @@ change fingerprint as the receipt's change (receipt base to merge tree). The
 emitted binding then names the group's base, not the receipt's. Anything else
 fails closed.
 
+The queue can wrap long lines in the final paragraph. To preserve the record,
+repeat it immediately above that paragraph inside a code block. Put exactly
+three backticks on each fence line and leave one empty line after the closing
+fence. A block with a language label leaves the final paragraph to be read
+on its own. The final paragraph is always required.
+
+When the block contains a record key, each line must match one or more
+consecutive whole lines of the paragraph, in order, with no lines left over.
+Only lines longer than 72 characters may wrap. Each break replaces one
+space. All other characters and all original line boundaries must match.
+
+A continuation that starts with a record key in any letter case or another
+trailer such as `Signed-off-by:` fails the check. This includes
+`Standing authority:` and applies even when the text is part of a valid
+display name. The URL and `sha256:` digest in `Merge-authorization` can
+each start a new line. A mismatch fails the check and leaves the paragraph
+visible for verification. A match restores the block's lines for the usual
+record checks.
+
 For a pull request with several commits the SQUASH queue writes the pull request
 body, then a line of nine dashes, then `Co-authored-by:` lines. The queue arm (for
 the squash-shaped group head only) and the post-merge arm (for the landed commit,
