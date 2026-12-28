@@ -308,6 +308,30 @@ test("repeat case (3): a test file that collects no test is RED (NOT-COLLECTED)"
   assertRed(runGate(sc, "run"), "NOT-COLLECTED");
 });
 
+// A test file of the base with a marker whose fix has merged: its test passes there.
+const MERGED_MARKER_TEST = `${TEST_HEAD}import { add, mul } from "../src/calc.mjs";\n\n// red-first-expect: the merged failure text\ntest("mul multiplies", () => {\n  assert.equal(mul(2, 3), 6);\n});\n`;
+const ADDED_CASE = `test("add sums two numbers", () => {\n  assert.equal(add(1, 2), 3);\n});\n`;
+
+test("a marker the file already had declares nothing: a new failing test beside it is PASS", async (t) => {
+  const sc = scenario(t, {
+    base: { ...BASE, "test/calc.test.mjs": MERGED_MARKER_TEST },
+    head: { "src/calc.mjs": CALC_FIX, "test/calc.test.mjs": `${MERGED_MARKER_TEST}\n${ADDED_CASE}` },
+  });
+  const r = runGate(sc, "run");
+  assertPass(r);
+  assert.deepEqual(r.verdict.files[0].markers, []);
+});
+
+test("a wrong marker the pull request adds beside an older one is TEXT-MISMATCH", async (t) => {
+  const sc = scenario(t, {
+    base: { ...BASE, "test/calc.test.mjs": MERGED_MARKER_TEST },
+    head: { "src/calc.mjs": CALC_FIX, "test/calc.test.mjs": `${MERGED_MARKER_TEST}\n// red-first-expect: expected 2 to equal 3\n${ADDED_CASE}` },
+  });
+  const r = runGate(sc, "run");
+  assertRed(r, "TEXT-MISMATCH");
+  assert.match(r.verdict.reasons.find((x) => x.code === "TEXT-MISMATCH").detail, /marker "expected 2 to equal 3"/);
+});
+
 test("repeat case (1): a marker that does not match the tool's wording is RED and shows the actual text", async (t) => {
   const marked = ADD_TEST.replace(TEST_HEAD, `${TEST_HEAD}// red-first-expect: expected 2 to equal 3\n`);
   const sc = scenario(t, { base: BASE, head: { "src/calc.mjs": CALC_FIX, "test/calc.test.mjs": marked } });

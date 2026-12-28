@@ -2357,7 +2357,9 @@ codes alone.
   least one test and fail at least one test by an assertion (`AssertionError`),
   or by the text of a `red-first-expect: <text>` marker line in the file. A
   marker text must appear in a test failure of that file (ANSI and whitespace
-  normalized, case-sensitive).
+  normalized, case-sensitive). Only a marker line the pull request adds counts:
+  a marker the file already had declares nothing, a renamed file counts as new,
+  and in a file whose diff git does not show no marker is read.
 - **What the fix adds**: a failure before the fix is also the right reason,
   without a marker, when its text names something only the fix side provides:
   a `TypeError: ... <name> is not a function` (or `is not a constructor`) or
