@@ -1968,10 +1968,10 @@ async function runGateIn(opts) {
     const files = plan.newTests.map((file) => {
       const source = git(repo, ["cat-file", "blob", `${plan.head}:${file}`]).stdout;
       sources.set(file, source);
-      // Pins only from the lines the pull request adds: a marker the file
+      // Markers and pins only from the lines the pull request adds: one the file
       // already had declares nothing (an unreadable diff declares nothing).
       const added = range.addedLines(file);
-      return { file, runner: NODE_TEST_IMPORT_RE.test(source) ? "node" : "vitest", markers: readMarkers(source), pins: added ? readPins(added.join("\n")) : [], status: statusOf.get(file) ?? "A" };
+      return { file, runner: NODE_TEST_IMPORT_RE.test(source) ? "node" : "vitest", markers: added ? readMarkers(added.join("\n")) : [], pins: added ? readPins(added.join("\n")) : [], status: statusOf.get(file) ?? "A" };
     });
     const phases = {};
     for (const phase of ["before", "head"]) {
