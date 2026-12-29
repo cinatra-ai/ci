@@ -6,8 +6,11 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { load } from "../lib/vendor/js-yaml/js-yaml.mjs";
 
+// 1000 bytes per second, not 1: while a server prepares a pack it may send only
+// 5-byte keep-alive packets, about 1 byte per second, which is not reliably
+// below a limit of 1.
 const directory = new URL("../../.github/workflows/", import.meta.url);
-const limits = { GIT_HTTP_LOW_SPEED_LIMIT: "1", GIT_HTTP_LOW_SPEED_TIME: "60" };
+const limits = { GIT_HTTP_LOW_SPEED_LIMIT: "1000", GIT_HTTP_LOW_SPEED_TIME: "60" };
 
 function callable(on) {
   if (typeof on === "string") return on === "workflow_call";
