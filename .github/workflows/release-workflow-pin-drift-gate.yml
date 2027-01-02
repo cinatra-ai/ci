@@ -1,29 +1,29 @@
 name: release-workflow-pin-drift-gate
 
-# Reusable release-workflow-pin-drift workflow. Fails CLOSED if any Cinatra
-# extension / connector repo's .github/workflows/release.yml calls the central
-# reusable-extension-release.yml at a ref whose `release` job is NOT behind the
-# `release-approval` Environment — i.e. a ref that would let a `v*` tag publish
-# with NO human-approval pause.
+# Reusable release-workflow-pin-drift workflow. Fails CLOSED if a public, not
+# archived repository of the org whose .github/workflows/release.yml calls the
+# central reusable-extension-release.yml can publish a `v*` tag with NO
+# human-approval pause:
+#   - a call is not pinned to a commit on the allowed list (a ref whose `release`
+#     job is behind the `release-approval` Environment), or
+#   - the repository has no `release-approval` Environment, or that Environment
+#     has no required reviewer, or administrators can bypass it.
 #
 # THE TRAP THIS CLOSES (opt-in vs enforced-default): the release-approval wall is
 # applied per-repo by PINNING the gated reusable-workflow ref. A control that is
 # opt-in-per-repo fails OPEN for every repo that did not opt in (an old pin, or a
 # new/scaffolded repo copying an old release.yml). The durable fix is
-# enforced-by-default: this gate scans EVERY org repo and reds the moment any one
-# of them pins a non-gated ref.
+# enforced-by-default: this gate scans EVERY public org repo and reds the moment
+# any one of them can release without a person.
 #
 # WHY NOT A REQUIRED PR CHECK: the drift lives in OTHER repos than the one a PR
-# touches, and enumerating org repos + reading each release.yml needs a token a
-# fork PR does not have. So this runs SCHEDULED / on demand only — never as a
-# required pull_request status context. When NO token is available the gate SKIPS
-# GREEN (exit 0 + ::notice) so it ships before the token is provisioned; when a
-# token IS present but a read degrades, the gate HARD FAILS (a degraded
-# privileged read must not mask drift).
+# touches. So this runs SCHEDULED / on demand only — never as a required
+# pull_request status context.
 #
-# AUTH: pass an operator-provisioned fine-grained PAT / App token as the
-# `release_pin_read_token` secret (repo contents:read across the org + read:org).
-# Absent => green skip.
+# AUTH: the workflow's own built-in token, read rights only, no secret. It reads
+# public repositories. Private ones are not read; they are counted when the
+# repository list shows them. A repository that could not be read turns the run
+# red, and the step summary says how many were read.
 #
 # A consuming repo (e.g. cinatra-ai/.github or cinatra-ai/ci) calls it from its
 # own thin SCHEDULED caller, e.g.:
@@ -37,8 +37,6 @@ name: release-workflow-pin-drift-gate
 #       with:
 #         org: cinatra-ai
 #         ref: <sha>  # the SAME 40-char SHA as the workflow @ref
-#       secrets:
-#         release_pin_read_token: ${{ secrets.RELEASE_PIN_DRIFT_READ_TOKEN }}
 #
 on:
   workflow_call:
@@ -51,10 +49,6 @@ on:
         description: "Git ref of this gate repo to check out (pin to a SHA in production)."
         type: string
         default: "main"
-    secrets:
-      release_pin_read_token:
-        description: "Fine-grained PAT / App token: repo contents:read across the org + read:org. Absent => green skip."
-        required: false
 
 permissions:
   contents: read
@@ -67,7 +61,7 @@ env:
 jobs:
   release-workflow-pin-drift-gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: Checkout gate
         id: checkout_gate
@@ -93,8 +87,9 @@ jobs:
 
       - name: Run gate
         env:
-          RELEASE_PIN_DRIFT_READ_TOKEN: ${{ secrets.release_pin_read_token }}
+          GH_TOKEN: ${{ github.token }}
+          ORG: ${{ inputs.org }}
         run: |
           node scripts/release-workflow-pin-drift-gate.mjs \
             --live \
-            --org "${{ inputs.org }}"
+            --org "$ORG"

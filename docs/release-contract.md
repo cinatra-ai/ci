@@ -105,11 +105,16 @@ reviewer) declared on the `release` job of `reusable-extension-release.yml`
 **Requirement (fails closed):** every extension repo's `release.yml` MUST pin
 `reusable-extension-release.yml@<ref>` to a **gated ref** — a SHA in
 [`config/release-workflow-gated-refs.json`](../config/release-workflow-gated-refs.json).
-Pinning an ungated ref publishes with **no** approval pause.
+Pinning an ungated ref publishes with **no** approval pause. The repo's
+`release-approval` Environment MUST have at least one required reviewer, and
+administrators MUST NOT be able to bypass it (`can_admins_bypass: false`):
+GitHub creates a missing Environment without any rule.
 
-This is **not** an opt-in convenience — it is enforced by the
-**release-workflow-pin-drift-gate** (a scheduled org-wide scan that reds if any
-repo pins a non-gated ref). The lesson it encodes: a control that is
+This is **not** an opt-in convenience — it is to be enforced by a scheduled scan
+of every public repo of the org. The schedule runs the scan from the commit it
+names: once that commit has the scan described here, the scan reds if one pins a
+non-gated ref, if its Environment does not ask a person, or if it could not be
+read (the README says what it reads). The lesson it encodes: a control that is
 *opt-in-per-repo* (each repo must remember to pin the gated ref) fails **open**
 for every repo that did not opt in — exactly the fail-open-by-default trap of an
 auth check gated on a per-repo flag. The durable fix is enforced-by-default: a
