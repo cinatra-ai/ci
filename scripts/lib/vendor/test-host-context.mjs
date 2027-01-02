@@ -103,6 +103,27 @@ export function sanitizeAtom(value, max = 120) {
   return stripped.length > max ? `${stripped.slice(0, max)}…` : stripped;
 }
 
+/** The JSON text of a setting. What JSON cannot write, such as a function, is refused. */
+function settingText(value) {
+  const text = JSON.stringify(value);
+  if (text === undefined) throw new TypeError("A setting must be a JSON value.");
+  return text;
+}
+
+/** An argument of `settings.compareAndSet` as JSON stores it. NaN and Infinity would read as null, which deletes. */
+function settingJson(value) {
+  const json = value === undefined ? null : JSON.parse(settingText(value));
+  if (json === null && typeof value === "number") throw new TypeError("A setting must be a finite number.");
+  return json;
+}
+
+/** The text of a JSON value that does not depend on the order of its keys. */
+function sortedJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(sortedJson).join()}]`;
+  return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${sortedJson(value[key])}`).join()}}`;
+}
+
 /** A chainable, callable, non-thenable inert sink (forward-compat for the
  * INERT release smoke — an unknown/future port or method never throws). */
 function makeChainableSink() {
@@ -329,7 +350,11 @@ export function createTestHostContext(opts = {}) {
   // Live in-memory fixture stores. Seeds are namespaced by the raw key the
   // author would pass (the host namespaces by org/package; here a flat map is
   // faithful enough for a single-extension local test).
-  const settingsStore = new Map(Object.entries(settings));
+  // The JSON text of each setting, so that nobody shares an object with the store.
+  const settingsStore = new Map(
+    Object.entries(settings).filter(([, value]) => value !== undefined).map(([key, value]) => [key, settingText(value)]),
+  );
+  const readSetting = (key) => JSON.parse(settingsStore.get(key) ?? "null");
   const secretsStore = new Map(Object.entries(secrets));
 
   // Seeded host-service providers, indexed by capabilityId. Validate seed shape
@@ -405,8 +430,18 @@ export function createTestHostContext(opts = {}) {
     // INERT (canary parity): the old probe's set/delete were async noops and get
     // returned null. Author mode round-trips the seeded in-memory store.
     settings: () => ({
-      get: async (key) => (settingsStore.has(key) ? settingsStore.get(key) : null),
-      set: inert ? asyncNoop : async (key, value) => { settingsStore.set(key, value); },
+      get: async (key) => readSetting(key),
+      set: inert ? asyncNoop : async (key, value) => { settingsStore.set(key, settingText(value)); },
+      // As on the host: JSON content is compared, null stands for an absent value and deletes
+      // as `next`, and a context that writes nothing answers false.
+      compareAndSet: inert ? async () => false : async (key, rawExpected, rawNext) => {
+        const expected = settingJson(rawExpected);
+        const next = settingJson(rawNext);
+        if (sortedJson(readSetting(key)) !== sortedJson(expected)) return false;
+        if (next !== null) settingsStore.set(key, settingText(next));
+        else if (expected !== null) settingsStore.delete(key);
+        return true;
+      },
       delete: inert ? asyncNoop : async (key) => { settingsStore.delete(key); },
     }),
     secrets: () => ({
