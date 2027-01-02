@@ -15,10 +15,14 @@
     "add its SHA below (and bump the extension repos onto it).",
     "",
     "59ee186 (no tag yet) carries the same wall, on the same job, and packs every",
-    "package through the build step, one without a start file included."
+    "package through the build step, one without a start file included.",
+    "",
+    "581f6fd (no tag yet) carries the same wall, on the same job, and its release",
+    "tool submits only after it has read that a person approved the run."
   ],
   "gatedRefs": [
     "1e4448a75dc27b7be4d52ac3ce0734fa7c766957",
-    "59ee18609cc83895c99a9d6c44b9006c41a770dc"
+    "59ee18609cc83895c99a9d6c44b9006c41a770dc",
+    "581f6fd6ea31ddac61df750e135da03464283914"
   ]
 }

@@ -1374,19 +1374,25 @@ node --test scripts/__tests__/governance-drift-gate.test.mjs
 
 ## release-workflow-pin-drift-gate
 
-Fails **closed** if any extension / connector repo's
+Fails **closed** if a public, not archived extension / connector repo whose
 `.github/workflows/release.yml` calls the central
-`reusable-extension-release.yml` at a ref whose `release` job is **not** behind
-the `release-approval` Environment — i.e. a ref that would let a `v*` tag
-publish with **no** human-approval pause.
+`reusable-extension-release.yml` could publish a `v*` tag with **no**
+human-approval pause. Each of these has to be true:
+
+- every call is a `uses:` line pinned to a commit on the allowed list (a ref
+  whose `release` job names the `release-approval` Environment),
+- the repo has the `release-approval` Environment with at least one required
+  reviewer,
+- administrators cannot bypass it (`can_admins_bypass: false`).
 
 **The trap it closes — opt-in vs enforced-default.** The `release-approval`
 wall is applied per repo by *pinning the gated reusable-workflow ref*. A
 security control that is opt-in-per-repo fails **open** for every repo that did
 not opt in — an older pin left behind, or a new/scaffolded repo that copies an
-old `release.yml`. This gate makes the wall enforced-by-default: it scans
-**every** org repo and reds the moment any one of them pins a non-gated ref, so
-a fail-open pin cannot sit undetected. (This is the same class of bug as an
+old `release.yml`; and GitHub creates a missing Environment without any rule.
+This gate makes the wall enforced-by-default: it scans **every** public org repo
+and reds the moment any one of them can release without a person, so a fail-open
+pin or Environment cannot sit undetected. (This is the same class of bug as an
 auth check that ships fail-open-by-default with an opt-in flag: the fix is
 never "remember to opt in each repo" — it is a default that fails closed and a
 gate that proves it.)
@@ -1403,17 +1409,29 @@ with no `release.yml` is skipped.
 
 ### Why it is SCHEDULED, not a required PR check
 
-The drift lives in repos **other** than the one a PR touches, and enumerating
-org repos + reading each `release.yml` needs a token a fork PR does not have.
-So this runs on a schedule / on demand only.
+The drift lives in repos **other** than the one a PR touches. So this runs on a
+schedule / on demand only.
 
-- Pass an operator-provisioned fine-grained PAT or App token
-  (repo `contents: read` across the org + `read:org`) as the
-  `release_pin_read_token` secret; it also honors `GH_TOKEN`/`GITHUB_TOKEN`.
-- When **no** token is available the gate **skips green** (`exit 0` + a
-  `::notice`) so it can ship before the token is provisioned.
-- When a token is **present** but a read fails / returns unparseable data, the
-  gate **hard fails** — a degraded privileged read must not mask drift.
+The schedule runs the scan from the commit it names. Until it is moved to a
+commit that has the scan described here, it still runs the earlier one.
+
+- It reads with the workflow's own built-in token (`github.token`), read rights
+  only. There is no secret to set up. Locally it takes `GH_TOKEN` or
+  `GITHUB_TOKEN`.
+- It is **never green about a repository it did not read**: a failed read, a
+  refused read, a limit answer of GitHub, a scan that ran out of time, no token,
+  and a list that yields no caller at all turn it red. A failed request or a
+  server error is tried up to three times. A limit answer is not retried: the
+  scan stops asking and names the time from which GitHub allows the next read.
+- The step summary says how many repositories were read.
+- **Private repositories are not read.** They are counted when the repository
+  list shows them to the token.
+- Only `release.yml` on the default branch is read, and only calls of the shared
+  workflow written there. A repo that publishes by another road is not judged.
+- Request budget: one request for each 100 repositories of the list, one for each
+  public repository and one more for each repository that calls the release
+  workflow or has no `release.yml`. The built-in token allows 1,000 requests an
+  hour.
 
 ### Residual gap (documented honestly)
 
@@ -1439,16 +1457,15 @@ jobs:
     with:
       org: cinatra-ai
       ref: <sha>  # the SAME 40-char SHA as the workflow @ref
-    secrets:
-      release_pin_read_token: ${{ secrets.RELEASE_PIN_DRIFT_READ_TOKEN }}
 ```
 
 ### Run locally
 
 ```sh
 # offline: audit a { repo -> release.yml text|null } map against the allowlist
+# (pins only; the Environment is read live)
 node scripts/release-workflow-pin-drift-gate.mjs --root <dir> --repos-json repos.json
-# live: scan the whole org via `gh` (needs a token; --only scopes to a subset)
+# live: scan the whole org (needs a token; --only <repo,repo> reads just those)
 GH_TOKEN=$(gh auth token) \
   node scripts/release-workflow-pin-drift-gate.mjs --live --org cinatra-ai
 node --test scripts/__tests__/release-workflow-pin-drift-gate.test.mjs
