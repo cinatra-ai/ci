@@ -154,13 +154,13 @@ test("auditPins: gated-ref match is case-insensitive on the SHA", () => {
 
 /* ------------------------------ the committed list ------------------------------ */
 
-test("the committed list accepts the v0.1.1 ref and the ref that packs every package through the build step", () => {
+test("the committed list accepts the ref the extensions pin and the ref that packs every package through the build step", () => {
   const { gatedRefs } = JSON.parse(
     fs.readFileSync(path.join(import.meta.dirname, "..", "..", "config", "release-workflow-gated-refs.json"), "utf8"),
   );
   const repos = {
-    "cinatra-ai/old-pin": releaseYml(GATED_SHA, "v0.1.1"),
-    "cinatra-ai/new-pin": releaseYml("59ee18609cc83895c99a9d6c44b9006c41a770dc", "v0.1.1-next.59ee186"),
+    "cinatra-ai/openai-connector": releaseYml(GATED_SHA),
+    "cinatra-ai/nango-connector": releaseYml("59ee18609cc83895c99a9d6c44b9006c41a770dc"),
   };
   assert.deepEqual(auditPins({ gatedRefs, repos }).findings, []);
 });
