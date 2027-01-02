@@ -8,7 +8,8 @@
  ],
  "exemptFileBasenamesExpiry": {},
  "lineExcludes": [
-  "source-leak-allow"
+  "source-leak-allow",
+  "^\\s*uses: cinatra-ai/ci/\\.github/workflows/release-workflow-pin-drift-gate\\.yml@[0-9a-f]{40} # v[0-9]+\\.[0-9]+\\.[0-9]+(-[a-z]+\\.[0-9a-f]+)?$"
  ],
  "skipDirPrefixes": [
   "scripts/__fixtures__/meta-commentary-parity/"
